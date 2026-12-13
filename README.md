@@ -42,20 +42,25 @@ examples below use `unimap` as shorthand.
 # 1. Target loci: gene span + 1500 bp flanks (IDs can be gene IDs/names, transcript or protein IDs)
 unimap loci -f ref.fa -a annotation.gff -g genes.txt -o loci.tsv
 
-# 2. Simulate read pairs (gzipped FASTQ, one pair of files per locus and read length)
-unimap simulate -f ref.fa -l loci.tsv -o sim/ -L 50,100,150 -F 100,150,200,250,300,400,500 \
-    --step 5 --orientation plus
+# 2. One-shot streaming run (3-stage MAPQ>=2 pre-filter + channel dedup + in-memory bowtie2 -> Zarr/Parquet)
+unimap run -f ref.fa -l loci.tsv -x ref_bt2_index -o sim/ \
+    -L 60,150 -F 50,70,100,120,150,170,200,250,300,350,400,450,500 \
+    --step 10 --orientation plus -t 8
 
-# 3. Write the alignment script, then run it (locally or inside a batch job)
-unimap align-script -s sim/ -x ref_bt2_index -t 8 --aligner-args='--very-sensitive'
-bash sim/align.sh
-
-# 4. Score
+# Or in sharded batch steps (used by the Nextflow pipeline, zero intermediate FASTQs or BAMs):
+unimap plan -f ref.fa -l loci.tsv -o sim/ -L 60,150 -F 50,70,100,150,200,300,500 --step 10 --n-batches 4
+for L in 60 150; do
+    for b in 001 002 003 004; do
+        unimap align-batch -s sim/ -L $L -b $b -x ref_bt2_index -t 8
+    done
+done
 unimap score -s sim/
 
-# 5. Explore interactively (opens a GLMakie window)
+# Explore interactively (opens a GLMakie window)
 unimap view sim/
 ```
+
+*(The standalone FASTQ/BAM commands `unimap simulate` and `unimap align-script` also remain available when raw simulated FASTQ or BAM files are desired.)*
 
 Results are written to `sim/scores/`: per-base tracks in a Zarr store and summary tables
 in Parquet. Every command takes `--help`.
@@ -232,30 +237,29 @@ Writes `SIM/align.sh`, which runs one bowtie2 job per read length to produce
 job. Re-running it skips read lengths that have already finished. **Don't sort or filter
 the BAMs**: scoring needs the two mates of each pair next to each other.
 
+### `unimap plan`, `unimap align-batch`, and `unimap run`
+
+The streaming batch path eliminates intermediate FASTQ and BAM files and cuts `bowtie2` work via channel deduplication and 3-stage `MAPQ >= 2` pre-filtering:
+
+- **Channel deduplication**: because mate length is `m = min(L, F)` and bowtie2 `-X` is fixed to `max(F)`, any `(L, F)` with `F <= L` is simulated and aligned once at the smallest read length `>= F` and broadcast across larger read lengths during `score`.
+- **Stage A (exact genome-wide concordant tie filter)**: rolling `ntHash` scan across the reference FASTA identifies fragments `(R1, R2)` with `>= 2` exact 0-mismatch concordant occurrences in the genome (guaranteed `AS = 0, XS = 0 -> MAPQ <= 1`), short-circuiting them before `bowtie2`.
+- **Stage B (single-end `L`-mer pre-screen)**: aligns distinct `L`-mers once in single-end mode; pairs where both mates align to their origin with `AS:i:0` and no `XS:i` tag are immediately scored `ST_CORRECT, MAPQ = 42`. (Tip: choosing `F` values divisible by `--step`, e.g. `70,120,170` with `--step 10`, puts all R1 and R2 `L`-mers on the same grid and removes denominator alternation.)
+- **Stage C (paired-end `bowtie2`)**: streams only the remaining ambiguous / diverged-paralog pairs as interleaved FASTA (`-f --interleaved - --no-mixed --no-discordant`) into `bowtie2` and scans SAM output live into compact `.scan.gz` shards. Pass `--no-prefilter` to align every pair and retain random `MAPQ 0-1` tie placements.
+
 ### `unimap score`
 | option | default | |
 |---|---|---|
-| `-s/--sim` | required | `simulate` output directory |
-| `--bam-dir` | `SIM/aln` | holds `sim_L{L}.bam`, or shards `sim_L{L}_*.bam` |
+| `-s/--sim` | required | `plan` or `simulate` output directory |
+| `--bam-dir` | `SIM/aln` | holds `.scan.gz` shards (`sim_L{L}[_*].scan.gz`) or BAMs (`sim_L{L}[_*].bam`) |
 | `-o/--out` | `SIM/scores` | |
-| `--cutoffs` | `0,2,5,10,20,30` | fragment MAPQ cutoffs |
+| `--cutoffs` | `2,10` | fragment MAPQ cutoffs (Bowtie2's distinct `MAPQ >= 2` plateaus) |
 | `--tolerance` | 0 | bp |
 | `--frag-mapq` | `min` | `min` or `max` |
 | `-L/--read-lengths` | all | score a subset |
 | `-f/--fasta` | from `simulate.toml` | use if the FASTA has moved |
+| `--tar-zarr` | false | stream `mappability.zarr.tar` directly in memory without unpacked chunk files |
 
-Denominators are rebuilt from the reference and checked against `tiling.tsv`, so pairs that
-are missing from the BAM still count against the score.
-
-The BAM for a read length may come as shards, e.g. one per alignment batch when bowtie2 runs
-as many independent jobs: `sim_L{L}_001.bam`, `sim_L{L}_002.bam`, ... Shards need no
-concatenating and are scanned in parallel. Any split works as long as both mates of a pair
-are in the same shard, adjacent, as bowtie2 writes them; a pair found in two shards is an
-error. Give either `sim_L{L}.bam` or shards, not both.
-
-Threads: shard scans, fragment tables and per-region tracks all run in parallel. Writing the
-Zarr store is serial (Zarr.jl's Blosc codec uses Blosc's global state), but each chunk is
-compressed with Blosc's own threads.
+Denominators are rebuilt from the reference using `O(1)` non-ACGT prefix sums and checked against `tiling.tsv`. Per-base tracks are assembled in chunk-aligned `16,384`-position slabs and compressed lock-free across threads with `Zarr.ZstdCompressor(level=3)`.
 
 ### `unimap view`
 | option | default | |
@@ -321,7 +325,7 @@ A Zarr v2 group. All loci are concatenated along one `position` axis, and each
 |---|---|---|---|
 | `n_simulated` | `[position, F, L]` | `(L, F, position)` | UInt16 |
 | `n_correct` | `[position, F, mapq_cutoff, L]` | `(L, mapq_cutoff, F, position)` | UInt16 |
-| `n_ectopic` | `[position, F, mapq_cutoff, L]` | `(L, mapq_cutoff, F, position)` | UInt32 |
+| `n_ectopic` | `[position, F, mapq_cutoff, L]` | `(L, mapq_cutoff, F, position)` | UInt16 (saturating) |
 | `L`, `F`, `mapq_cutoff` | 1-D | 1-D | grid values |
 
 - The group attributes hold `loci`: one entry per locus with `locus_id, chrom, start0,
@@ -330,8 +334,9 @@ A Zarr v2 group. All loci are concatenated along one `position` axis, and each
   genomic `start0 + i - 1`.
 - The attributes also hold `genome_checksum`, the grid, the scoring settings and
   `log_ratio_pseudocount`.
-- Chunks are 16,384 positions × all F × all cutoffs for one L, compressed with
-  Blosc/zstd. Reading one locus for one read length therefore touches only a few chunks.
+- Chunks are 16,384 positions × all F × all cutoffs for one L, compressed with Zstd
+  (`ZstdCompressor(level=3)`). Reading one locus for one read length therefore touches only
+  a few chunks.
 
 Reading the tracks:
 

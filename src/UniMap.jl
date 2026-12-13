@@ -10,11 +10,13 @@ using TOML
 using XAM: BAM
 using Zarr
 
-export parse_int_list, parse_orientation,
+export parse_int_list, parse_orientation, canonical_read_length, owned_fragment_lengths,
        IndexedFasta, fetch_seq, chrom_length,
        Locus, Annotation, read_annotation, build_loci, read_loci, write_loci, read_id_list,
-       fragment_starts, fragment_has_n, read_name, parse_read_name, TileSummary, simulate,
-       write_align_script, score_simulation, locus_track, map_back, ectopic_rate, log2_ratio,
+       fragment_starts, non_acgt_prefix, fragment_has_n, read_name, parse_read_name, TileSummary,
+       simulate, plan_batches, plan_simulation,
+       write_align_script, align_and_scan_batch, run_unimap,
+       score_simulation, locus_track, map_back, ectopic_rate, log2_ratio,
        view_mappability
 
 include("grid.jl")
@@ -23,6 +25,7 @@ include("loci.jl")
 include("tiler.jl")
 include("align.jl")
 include("score.jl")
+include("batch.jl")
 include("cli.jl")
 
 # GLMakie is loaded only when the viewer is used, so the CLI and HPC runs never pay for it.

@@ -26,3 +26,25 @@ function check_lengths(name::AbstractString, v::AbstractVector{<:Integer})
     allunique(v) || throw(ArgumentError("$name must be unique"))
     return sort!(collect(Int, v))
 end
+
+"""
+    canonical_read_length(Ls, L, F) -> Int
+
+Simulated reads for `(L, F)` have mate length `m = min(L, F)`, independent of `L` once
+`F <= L`. When `Ls` is sorted ascending, every `(L, F)` with `F <= L` is identical to
+`(L0, F)` where `L0` is the smallest simulated read length `>= F`.
+"""
+function canonical_read_length(Ls::AbstractVector{<:Integer}, L::Integer, F::Integer)
+    F > L && return Int(L)
+    idx = findfirst(>=(F), Ls)
+    return idx === nothing ? Int(L) : Int(Ls[idx])
+end
+
+"""
+    owned_fragment_lengths(Ls, L, Fs) -> Vector{Int}
+
+Subset of `Fs` whose canonical read length in `Ls` is `L` (i.e. not already simulated and
+aligned identically by a shorter read length in `Ls`).
+"""
+owned_fragment_lengths(Ls::AbstractVector{<:Integer}, L::Integer, Fs::AbstractVector{<:Integer}) =
+    Int[Int(F) for F in Fs if canonical_read_length(Ls, L, F) == L]

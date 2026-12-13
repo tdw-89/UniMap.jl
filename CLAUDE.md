@@ -14,7 +14,7 @@ behind the counts. `docs/simulation_findings.md` records measured parameter choi
 julia --project -e 'using Pkg; Pkg.instantiate()'                 # setup (Julia >= 1.12)
 julia --project -e 'using Pkg; Pkg.test(julia_args=["-t", "4"])'  # full test suite
 julia -t 4 --project test/runtests.jl                             # faster: run tests without Pkg.test
-julia -t 8 --project -m UniMap <command> --help                   # run the CLI (loci|simulate|align-script|score|view)
+julia -t 8 --project -m UniMap <command> --help                   # CLI (loci|plan|align-batch|run|simulate|align-script|score|view)
 ```
 
 - All tests are in `test/runtests.jl`, one top-level `@testset "UniMap"` with nested testsets, and
@@ -22,50 +22,46 @@ julia -t 8 --project -m UniMap <command> --help                   # run the CLI 
   helpers and `const` genome at the top) plus that block in a REPL with `using UniMap, Test, Random`.
 - The `"align + score (synthetic genome)"` end-to-end testset only runs when `bowtie2`,
   `bowtie2-build` and `samtools` are on `PATH`. Otherwise it is skipped with a warning.
-- Use `-t N` with N > 1 so the threaded paths get exercised: `simulate` threads over loci and
-  `score` threads over BAM shards, regions and read lengths.
+- Use `-t N` with N > 1 so the threaded paths get exercised: `plan`/`simulate` thread over regions,
+  `align-batch` threads Stage A genome scanning and pipes directly to `bowtie2`, and `score` threads
+  over shards, region slabs and Zstd chunk compression.
 
 ## Architecture
 
-The pipeline has four stages, each a CLI subcommand in `src/cli.jl`, and they communicate **only
-through files in the simulation directory**:
+The pipeline supports both a zero-FASTQ/zero-BAM streaming batch path (`plan → align-batch → score`,
+or `run` on a single machine) and the legacy file-based path (`simulate → align-script → score`):
 
 1. **`loci.jl`**: GFF3/GTF/BED → `Locus` records (gene span + strand-aware flanks).
    `merge_regions` merges loci that could share a fragment (gap ≤ max F − 2) into *simulation
    regions*. Downstream code tiles and counts regions, then cuts per-locus outputs back out
    (`locus_rows`).
-2. **`tiler.jl`** (`simulate`): writes FASTQ per region × read length, plus `loci.tsv`,
-   `regions.tsv`, `tiling.tsv` and `simulate.toml` (grid + reference SHA-256). The fragment's
-   origin is encoded in the read name (`read_name`/`parse_read_name`:
-   `regionID|chrom|fragStart0|F|orient`). This is the only link between a BAM record and where
-   it was simulated from.
-3. **`align.jl`** (`align-script`): writes `align.sh` (one bowtie2 run per L → unsorted
-   `aln/sim_L{L}.bam`) and `align.toml`. UniMap never runs bowtie2 itself.
-4. **`score.jl`** (`score_simulation`): does **not** read the FASTQs. It re-enumerates every
-   simulated fragment from the reference with `fragment_starts`/`fragment_has_n` into
-   `LocusFrags` (a flat status/MAPQ vector indexed by F, then start, then orientation; see
-   `frag_slot`) and checks the result against `tiling.tsv`. It then streams the name-grouped BAM
-   (`scan_bam!`), classifies each pair (`classify_pair` → `ST_*` codes), and builds per-base
-   counts (`region_tracks!`) plus Parquet summaries.
+2. **`tiler.jl`** (`plan` / `simulate`): `plan_simulation` enumerates `tiling.tsv` via `O(1)`
+   `non_acgt_prefix` checks, deduplicates `F <= L` channels via `owned_fragment_lengths`, and packs
+   balanced batches (`batch_plan.tsv`, `batches.tsv`) without writing FASTQ files. `simulate`
+   remains available when gzipped FASTQs are wanted on disk.
+3. **`batch.jl`** (`align-batch` / `run`): `align_and_scan_batch` runs 3-stage `MAPQ >= 2`
+   pre-filtering (Stage A rolling `ntHash` exact genome-wide concordant tie filter, Stage B
+   deduplicated single-end `L`-mer `bowtie2` pre-screen, Stage C streaming interleaved FASTA
+   `bowtie2 -f --interleaved - --no-mixed --no-discordant`) and parses SAM stdout live into compact
+   `.scan.gz` shards (`UMAPSCN1` binary format). `--no-prefilter` disables Stages A/B to preserve
+   random `MAPQ 0-1` tie placements.
+4. **`align.jl`** (`align-script`): writes `align.sh` for legacy FASTQ/BAM workflows.
+5. **`score.jl`** (`score_simulation`): merges `.scan.gz` shards (broadcasting deduplicated `F <= L`
+   channels from `canonical_read_length(Ls, L, F)`) or legacy BAMs/shards (`scan_bam!`), builds
+   chunk-aligned `16_384`-position slabs (`write_read_length_tracks!`), and writes Zstd-compressed
+   Zarr v2 arrays (`Zarr.ZstdCompressor(level=3)`, lock-free across threads) either to
+   `mappability.zarr` or directly into `mappability.zarr.tar` (`TarZarrStore`, `--tar-zarr`).
 
 Invariants that span files:
 
-- `simulate` and `score` must enumerate fragments identically. Any change to `fragment_starts`,
-  `sim_region`, `fragment_has_n`, orientation order or step handling affects both, and
-  `tiling.tsv` validation will fail on old simulation directories.
+- `plan`/`simulate`, `align-batch` and `score` must enumerate fragments identically (`fragment_starts`,
+  `sim_region`, `non_acgt_prefix`/`fragment_has_n`, orientation order and step).
 - Coordinates are 0-based half-open everywhere (`start0`/`end0`) except Julia array indexing.
   Zarr locus `k` occupies positions `offset+1 : offset+(end0-start0)`.
-- Tracks store raw **counts** (`n_simulated`, `n_correct`, `n_ectopic`), never ratios. Derived
-  quantities (`map_back`, `ectopic_rate`, `log2_ratio` with `LOG_RATIO_PSEUDOCOUNT`) are computed
-  on read, in `locus_track` and in the viewer.
-- BAMs must stay in bowtie2 output order (mates adjacent). Never sort or filter them. A read
-  length's BAM may be split into shards `sim_L{L}_*.bam` (`bam_paths`); they hold disjoint
-  pairs and are scanned concurrently into the same `LocusFrags`, with per-shard
-  landings/bleed/sites combined by `merge_scans` (which also catches a pair in two shards).
-- Zarr writes go through one lock: Zarr.jl's Blosc codec calls `blosc_compress` and
-  `blosc_set_compressor`, which use Blosc's global state. Don't remove it; parallelism inside a
-  chunk comes from `Blosc.set_num_threads`.
-- `n_simulated`/`n_correct` are UInt16, so 2×max F must fit in UInt16 (checked in `score_simulation`).
+- Tracks store raw **counts** (`n_simulated`, `n_correct`, saturating `UInt16` `n_ectopic`), never
+  ratios. Default cutoffs are `"2,10"` (`DEFAULT_CUTOFFS`).
+- Pre-filtered `.scan.gz` shards are exact for cutoffs in `2..30` and refuse cutoffs `< 2` or `> 30`.
+- `n_simulated`/`n_correct`/`n_ectopic` are `UInt16`, so `2×max F` must fit in `UInt16`.
 
 **Viewer** (`viewer.jl`, a submodule `UniMap.Viewer`): GLMakie is deliberately **not** loaded at
 module load. `load_viewer()` in `src/UniMap.jl` `include`s `viewer.jl` on first use and calls it

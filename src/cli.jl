@@ -7,14 +7,23 @@ function cli_settings()
         "loci"
             help = "build target loci (gene span + strand-aware flanks) from an annotation"
             action = :command
+        "plan"
+            help = "plan simulation regions and balanced alignment batches without writing FASTQs"
+            action = :command
+        "align-batch"
+            help = "fused pre-filtered streaming bowtie2 alignment and live SAM scanning into a .scan.gz shard"
+            action = :command
+        "run"
+            help = "end-to-end single-node run: plan -> streaming pre-filtered alignment -> score"
+            action = :command
         "simulate"
             help = "tile loci with error-free paired-end fragments and write gzipped FASTQ"
             action = :command
         "align-script"
-            help = "write a bash script that aligns the simulated reads with bowtie2"
+            help = "write a bash script that aligns simulated FASTQ files with bowtie2"
             action = :command
         "score"
-            help = "classify aligned simulated pairs; write per-base tracks (Zarr) and summaries (Parquet)"
+            help = "classify aligned simulated pairs (from .scan.gz shards or BAMs); write Zarr tracks and Parquet summaries"
             action = :command
         "view"
             help = "interactive 3-D viewer of per-base mappability (GLMakie window)"
@@ -23,7 +32,7 @@ function cli_settings()
 
     @add_arg_table! s["view"] begin
         "zarr"
-            help = "path to scores/mappability.zarr, or a `simulate` directory containing scores/"
+            help = "path to scores/mappability.zarr, or a simulation directory containing scores/"
             required = true
         "--locus"
             help = "locus to show first"
@@ -36,6 +45,174 @@ function cli_settings()
             help = "MAPQ cutoff shown first by the track and boxplot views"
             arg_type = Int
             default = 2
+    end
+
+    @add_arg_table! s["plan"] begin
+        "--fasta", "-f"
+            help = "reference FASTA (with samtools .fai index); must be the one the aligner index was built from"
+            required = true
+        "--loci", "-l"
+            help = "loci TSV from `unimap loci`, or a BED of loci (used as-is)"
+        "--annotation", "-a"
+            help = "GFF3 or GTF; alternative to --loci (requires --genes)"
+        "--genes", "-g"
+            help = "IDs to resolve against --annotation (file or comma-separated)"
+        "--upstream"
+            help = "flank upstream of the TSS (bp), with --annotation"
+            arg_type = Int
+            default = 1500
+        "--downstream"
+            help = "flank downstream of the TES (bp), with --annotation"
+            arg_type = Int
+            default = 1500
+        "--out", "-o"
+            help = "output simulation directory"
+            required = true
+        "--read-lengths", "-L"
+            help = "comma-separated read lengths, e.g. 60,150"
+            required = true
+        "--fragment-lengths", "-F"
+            help = "comma-separated fragment lengths, e.g. 50,75,100,150,200,300,500; the largest sets bowtie2 -X"
+            required = true
+        "--step"
+            help = "bp between consecutive fragment starts"
+            arg_type = Int
+            default = 10
+        "--orientation"
+            help = "which read orientations to simulate per fragment: both, plus or minus"
+            default = "plus"
+        "--qual"
+            help = "uniform base quality character"
+            default = "I"
+        "--n-batches"
+            help = "fixed number of alignment batches per read length (0 = derive from --pairs-per-batch)"
+            arg_type = Int
+            default = 0
+        "--pairs-per-batch"
+            help = "target read pairs per alignment batch when --n-batches is 0"
+            arg_type = Int
+            default = 35_000_000
+        "--no-dedup"
+            help = "do not deduplicate identical F <= L channels across read lengths"
+            action = :store_true
+        "--no-checksum"
+            help = "skip SHA-256 of the reference FASTA"
+            action = :store_true
+    end
+
+    @add_arg_table! s["align-batch"] begin
+        "--sim", "-s"
+            help = "`unimap plan` simulation directory"
+            required = true
+        "--read-length", "-L"
+            help = "read length to align"
+            arg_type = Int
+            required = true
+        "--batch", "-b"
+            help = "batch ID from batch_plan.tsv (omit to align all regions together)"
+        "--index", "-x"
+            help = "bowtie2 index prefix (built from the same FASTA)"
+            required = true
+        "--fasta", "-f"
+            help = "reference FASTA, if it has moved since `plan`"
+        "--out", "-o"
+            help = "output .scan.gz shard path (default: SIM/aln/sim_L{L}[_{batch}].scan.gz)"
+        "--log"
+            help = "optional alignment log file path"
+        "--threads", "-t"
+            help = "bowtie2 threads"
+            arg_type = Int
+            default = 4
+        "--aligner-args"
+            help = "extra bowtie2 arguments; use the = form, e.g. --aligner-args='--very-sensitive'"
+            default = ""
+        "--bowtie2"
+            help = "bowtie2 executable"
+            default = "bowtie2"
+        "--no-prefilter"
+            help = "disable MAPQ>=2 pre-filtering (align every pair with paired-end bowtie2, preserving random MAPQ 0-1 ties)"
+            action = :store_true
+        "--tolerance"
+            help = "allowed bp difference from the origin position and fragment length"
+            arg_type = Int
+            default = 0
+        "--frag-mapq"
+            help = "fragment MAPQ rule: min or max"
+            default = "min"
+        "--expected-pairs"
+            help = "assert the batch holds this exact number of owned pairs"
+            arg_type = Int
+    end
+
+    @add_arg_table! s["run"] begin
+        "--fasta", "-f"
+            help = "reference FASTA (with samtools .fai index)"
+            required = true
+        "--loci", "-l"
+            help = "loci TSV from `unimap loci`, or a BED of loci"
+        "--annotation", "-a"
+            help = "GFF3 or GTF; alternative to --loci (requires --genes)"
+        "--genes", "-g"
+            help = "IDs to resolve against --annotation (file or comma-separated)"
+        "--upstream"
+            help = "flank upstream of the TSS (bp), with --annotation"
+            arg_type = Int
+            default = 1500
+        "--downstream"
+            help = "flank downstream of the TES (bp), with --annotation"
+            arg_type = Int
+            default = 1500
+        "--index", "-x"
+            help = "bowtie2 index prefix"
+            required = true
+        "--out", "-o"
+            help = "output directory"
+            required = true
+        "--read-lengths", "-L"
+            help = "comma-separated read lengths, e.g. 60,150"
+            required = true
+        "--fragment-lengths", "-F"
+            help = "comma-separated fragment lengths, e.g. 50,75,100,150,200,300,500"
+            required = true
+        "--step"
+            help = "bp between consecutive fragment starts"
+            arg_type = Int
+            default = 10
+        "--orientation"
+            help = "which read orientations to simulate: both, plus or minus"
+            default = "plus"
+        "--qual"
+            help = "uniform base quality character"
+            default = "I"
+        "--threads", "-t"
+            help = "bowtie2 threads"
+            arg_type = Int
+            default = Threads.nthreads()
+        "--aligner-args"
+            help = "extra bowtie2 arguments"
+            default = ""
+        "--bowtie2"
+            help = "bowtie2 executable"
+            default = "bowtie2"
+        "--no-prefilter"
+            help = "disable MAPQ>=2 pre-filtering"
+            action = :store_true
+        "--cutoffs"
+            help = "comma-separated fragment MAPQ cutoffs"
+            default = DEFAULT_CUTOFFS
+        "--tolerance"
+            help = "allowed bp difference from origin"
+            arg_type = Int
+            default = 0
+        "--frag-mapq"
+            help = "fragment MAPQ rule: min or max"
+            default = "min"
+        "--tar-zarr"
+            help = "stream mappability.zarr.tar directly without unpacked chunk files"
+            action = :store_true
+        "--no-checksum"
+            help = "skip SHA-256 of the reference FASTA"
+            action = :store_true
     end
 
     @add_arg_table! s["align-script"] begin
@@ -62,10 +239,10 @@ function cli_settings()
 
     @add_arg_table! s["score"] begin
         "--sim", "-s"
-            help = "`unimap simulate` output directory"
+            help = "`unimap plan` or `unimap simulate` output directory"
             required = true
         "--bam-dir"
-            help = "directory containing sim_L{L}.bam, or shards sim_L{L}_*.bam scanned in parallel (default: SIM/aln)"
+            help = "directory containing .scan.gz shards or sim_L{L}[_*].bam (default: SIM/aln)"
         "--out", "-o"
             help = "output directory (default: SIM/scores)"
         "--cutoffs"
@@ -81,7 +258,10 @@ function cli_settings()
         "--read-lengths", "-L"
             help = "score only these read lengths (default: all simulated)"
         "--fasta", "-f"
-            help = "reference FASTA, if it has moved since `simulate`"
+            help = "reference FASTA, if it has moved since `plan`/`simulate`"
+        "--tar-zarr"
+            help = "stream mappability.zarr.tar directly without unpacked chunk files on disk"
+            action = :store_true
     end
 
     @add_arg_table! s["loci"] begin
@@ -170,6 +350,61 @@ function cmd_loci(args)
     @info "Wrote $(length(loci)) loci to $(args["out"])"
 end
 
+function cmd_plan(args)
+    fa = IndexedFasta(args["fasta"])
+    loci = load_loci(args, fa)
+    length(args["qual"]) == 1 || error("--qual must be a single character")
+    provenance = Dict{String,Any}("command" => "plan",
+        "loci_source" => something(args["loci"], args["annotation"]),
+        "genes" => something(args["genes"], ""),
+        "upstream" => args["upstream"], "downstream" => args["downstream"])
+    plan_simulation(fa, loci, args["out"];
+                    read_lengths=parse_int_list(args["read-lengths"]),
+                    fragment_lengths=parse_int_list(args["fragment-lengths"]),
+                    step=args["step"], orientation=args["orientation"],
+                    qual=only(args["qual"]), checksum=!args["no-checksum"],
+                    n_batches=args["n-batches"], pairs_per_batch=args["pairs-per-batch"],
+                    dedup_channels=!args["no-dedup"], provenance)
+end
+
+function cmd_align_batch(args)
+    align_and_scan_batch(args["sim"];
+                         L=args["read-length"],
+                         index=args["index"],
+                         fasta=args["fasta"],
+                         batch=args["batch"],
+                         out=args["out"],
+                         log_out=args["log"],
+                         threads=args["threads"],
+                         aligner_args=args["aligner-args"],
+                         bowtie2=args["bowtie2"],
+                         prefilter=!args["no-prefilter"],
+                         tolerance=args["tolerance"],
+                         frag_mapq=args["frag-mapq"],
+                         expected_pairs=args["expected-pairs"])
+end
+
+function cmd_run(args)
+    fa = IndexedFasta(args["fasta"])
+    loci = load_loci(args, fa)
+    length(args["qual"]) == 1 || error("--qual must be a single character")
+    provenance = Dict{String,Any}("command" => "run",
+        "loci_source" => something(args["loci"], args["annotation"]),
+        "genes" => something(args["genes"], ""),
+        "upstream" => args["upstream"], "downstream" => args["downstream"])
+    run_unimap(fa, loci, args["out"];
+               index=args["index"],
+               read_lengths=parse_int_list(args["read-lengths"]),
+               fragment_lengths=parse_int_list(args["fragment-lengths"]),
+               step=args["step"], orientation=args["orientation"],
+               qual=only(args["qual"]), threads=args["threads"],
+               aligner_args=args["aligner-args"], bowtie2=args["bowtie2"],
+               prefilter=!args["no-prefilter"],
+               cutoffs=parse_int_list(args["cutoffs"]),
+               tolerance=args["tolerance"], frag_mapq=args["frag-mapq"],
+               tar_zarr=args["tar-zarr"], checksum=!args["no-checksum"], provenance)
+end
+
 function cmd_simulate(args)
     fa = IndexedFasta(args["fasta"])
     loci = load_loci(args, fa)
@@ -198,7 +433,8 @@ function cmd_score(args)
                      out=something(args["out"], joinpath(sim, "scores")),
                      cutoffs=parse_int_list(args["cutoffs"]), tolerance=args["tolerance"],
                      frag_mapq=args["frag-mapq"], fasta=args["fasta"],
-                     read_lengths=args["read-lengths"] === nothing ? nothing : parse_int_list(args["read-lengths"]))
+                     read_lengths=args["read-lengths"] === nothing ? nothing : parse_int_list(args["read-lengths"]),
+                     tar_zarr=args["tar-zarr"])
 end
 
 function (@main)(argv)
@@ -207,6 +443,12 @@ function (@main)(argv)
     sub = args[cmd]
     if cmd == "loci"
         cmd_loci(sub)
+    elseif cmd == "plan"
+        cmd_plan(sub)
+    elseif cmd == "align-batch"
+        cmd_align_batch(sub)
+    elseif cmd == "run"
+        cmd_run(sub)
     elseif cmd == "simulate"
         cmd_simulate(sub)
     elseif cmd == "align-script"

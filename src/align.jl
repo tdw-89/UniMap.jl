@@ -78,7 +78,7 @@ function write_align_script(simdir::AbstractString; index::AbstractString, threa
             done
         done < <(locus_ids)
         echo "[\$(date)] aligning L=\$L"
-        "\$BOWTIE2" -x "\$INDEX" --threads "\$THREADS" "\${ALIGNER_ARGS[@]}" \\
+        "\$BOWTIE2" -x "\$INDEX" --threads "\$THREADS" --no-mixed --no-discordant "\${ALIGNER_ARGS[@]}" \\
             -1 <(mates "\$L" R1) -2 <(mates "\$L" R2) 2> "aln/sim_L\${L}.bowtie2.log" \\
             | "\$SAMTOOLS" view -b -o "\$bam" -
         touch "\$bam.done"

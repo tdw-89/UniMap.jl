@@ -21,7 +21,22 @@ sim_region(locus::Locus, fmax::Integer, chromlen::Integer) =
     (max(0, locus.start0 - fmax + 1), min(chromlen, locus.end0 + fmax - 1))
 
 """
-    fragment_has_n(seq, i, F, m)
+    non_acgt_prefix(seq) -> Vector{Int32}
+
+Prefix counts of non-ACGT bases (`p[k+1]` = count in `seq[1:k]`), allowing `O(1)`
+`fragment_has_n(p, i, F, m)` queries across all fragment lengths and read lengths.
+"""
+function non_acgt_prefix(seq::AbstractVector{UInt8})
+    p = Vector{Int32}(undef, length(seq) + 1)
+    p[1] = 0
+    @inbounds for i in eachindex(seq)
+        p[i + 1] = p[i] + Int32(!isacgt(seq[i]))
+    end
+    return p
+end
+
+"""
+    fragment_has_n(seq_or_prefix, i, F, m)
 
 True if either sequenced end (first `m` or last `m` bases) of the fragment starting at
 1-based index `i` of `seq` contains a non-ACGT base. Such fragments are not simulated
@@ -36,6 +51,9 @@ function fragment_has_n(seq::AbstractVector{UInt8}, i::Integer, F::Integer, m::I
     end
     return false
 end
+
+@inline fragment_has_n(bad_prefix::AbstractVector{<:Integer}, i::Integer, F::Integer, m::Integer) =
+    @inbounds (bad_prefix[i + m] != bad_prefix[i]) || (bad_prefix[i + F] != bad_prefix[i + F - m])
 
 """
     read_name(region_id, chrom, frag_start0, F, orient)
@@ -93,6 +111,7 @@ function tile_locus!(io1::IO, io2::IO, locus::Locus, seq::AbstractVector{UInt8},
     fwd = Vector{UInt8}(undef, L)
     rev = Vector{UInt8}(undef, L)
     q = fill(UInt8(qual), L)
+    bad = non_acgt_prefix(seq)
     rows = TileSummary[]
     for F in Fs
         m = min(L, F)
@@ -101,7 +120,7 @@ function tile_locus!(io1::IO, io2::IO, locus::Locus, seq::AbstractVector{UInt8},
         nskip = 0
         for f0 in starts
             i = f0 - region_start0 + 1
-            if fragment_has_n(seq, i, F, m)
+            if fragment_has_n(bad, i, F, m)
                 nskip += 1
                 continue
             end
@@ -118,6 +137,30 @@ function tile_locus!(io1::IO, io2::IO, locus::Locus, seq::AbstractVector{UInt8},
         n = length(starts)
         push!(rows, TileSummary(locus.id, L, F, step, n > 0 ? first(starts) : -1, n > 0 ? last(starts) : -1,
                                 n, nskip, length(orientations) * (n - nskip)))
+    end
+    return rows
+end
+
+"""
+    count_region_tiles(locus, bad_prefix, region_start0, chromlen, L, Fs, step, n_orient) -> Vector{TileSummary}
+
+Enumerate `TileSummary` rows for `(locus, L, Fs)` using `O(1)` prefix-sum N checks,
+without materialising simulated FASTQ files on disk.
+"""
+function count_region_tiles(locus::Locus, bad_prefix::AbstractVector{<:Integer}, region_start0::Integer,
+                            chromlen::Integer, L::Integer, Fs::AbstractVector{<:Integer}, step::Integer,
+                            n_orient::Integer)
+    rows = Vector{TileSummary}(undef, length(Fs))
+    for (j, F) in enumerate(Fs)
+        m = min(L, F)
+        starts = fragment_starts(locus, F, step, chromlen)
+        nskip = 0
+        @inbounds for f0 in starts
+            fragment_has_n(bad_prefix, f0 - region_start0 + 1, F, m) && (nskip += 1)
+        end
+        n = length(starts)
+        rows[j] = TileSummary(locus.id, L, F, step, n > 0 ? first(starts) : -1, n > 0 ? last(starts) : -1,
+                              n, nskip, n_orient * (n - nskip))
     end
     return rows
 end
@@ -239,4 +282,158 @@ function simulate(fa::IndexedFasta, loci::AbstractVector{Locus}, outdir::Abstrac
     open(io -> TOML.print(io, meta), joinpath(outdir, "simulate.toml"), "w")
     @info "Done" outdir total_pairs = sum(r -> r.n_pairs, all_rows)
     return all_rows
+end
+
+"""
+    plan_batches(regions, rows, Ls, Fs; n_batches=0, pairs_per_batch=35_000_000, dedup_channels=true)
+        -> (; batch_of_region, manifest)
+
+Greedy longest-first packing of simulation regions into balanced batches (ties broken by
+`regions` order). When `dedup_channels=true`, each `(L, F)` with `F <= L` is aligned only by
+its canonical read length `canonical_read_length(Ls, L, F)`.
+"""
+function plan_batches(regions::AbstractVector{Locus}, rows::AbstractVector{TileSummary},
+                      Ls::AbstractVector{<:Integer}, Fs::AbstractVector{<:Integer};
+                      n_batches::Integer=0, pairs_per_batch::Integer=35_000_000,
+                      dedup_channels::Bool=true)
+    isempty(regions) && error("no regions to batch")
+    owned = Dict(L => Set(dedup_channels ? owned_fragment_lengths(Ls, L, Fs) : collect(Int, Fs)) for L in Ls)
+    r_index = Dict(r.id => k for (k, r) in enumerate(regions))
+    reg_L_pairs = zeros(Int, length(regions), length(Ls))
+    L_index = Dict(Int(L) => t for (t, L) in enumerate(Ls))
+    for row in rows
+        t = L_index[row.L]
+        row.F in owned[row.L] || continue
+        reg_L_pairs[r_index[row.region_id], t] += row.n_pairs
+    end
+    reg_total = vec(sum(reg_L_pairs; dims=2))
+    per_L = vec(sum(reg_L_pairs; dims=1))
+
+    B = if n_batches > 0
+        Int(n_batches)
+    else
+        pairs_per_batch > 0 || throw(ArgumentError("pairs_per_batch must be > 0 when n_batches <= 0"))
+        m = isempty(per_L) ? 0 : maximum(per_L)
+        max(1, cld(m, Int(pairs_per_batch)))
+    end
+    B = min(B, 999, length(regions))
+
+    order = sortperm(1:length(regions); by=k -> (-reg_total[k], k))
+    loads = zeros(Int, B)
+    assign = zeros(Int, length(regions))
+    for k in order
+        b = argmin(loads)
+        loads[b] += reg_total[k]
+        assign[k] = b
+    end
+
+    batch_ids = [lpad(b, 3, '0') for b in 1:B]
+    batch_of_region = [batch_ids[assign[k]] for k in eachindex(regions)]
+    manifest = NamedTuple{(:L, :batch, :n_regions, :n_pairs),Tuple{Int,String,Int,Int}}[]
+    for (t, L) in enumerate(Ls)
+        isempty(owned[L]) && continue
+        for b in 1:B
+            ks = [k for k in eachindex(regions) if assign[k] == b]
+            isempty(ks) && continue
+            push!(manifest, (L=Int(L), batch=batch_ids[b], n_regions=length(ks),
+                             n_pairs=sum(reg_L_pairs[k, t] for k in ks)))
+        end
+    end
+    return (; batch_of_region, manifest)
+end
+
+function write_batch_plan(plan_path::AbstractString, manifest_path::AbstractString,
+                          regions::AbstractVector{Locus}, batch_of_region::AbstractVector{<:AbstractString},
+                          manifest)
+    order = sortperm(1:length(regions); by=k -> (batch_of_region[k], k))
+    open(plan_path, "w") do io
+        println(io, "region_id\tbatch")
+        for k in order
+            println(io, regions[k].id, '\t', batch_of_region[k])
+        end
+    end
+    open(manifest_path, "w") do io
+        println(io, "L\tbatch\tn_regions\tn_pairs")
+        for m in manifest
+            println(io, m.L, '\t', m.batch, '\t', m.n_regions, '\t', m.n_pairs)
+        end
+    end
+end
+
+"""
+    plan_simulation(fa, loci, outdir; read_lengths, fragment_lengths, step=1, orientation="both",
+                    qual='I', checksum=true, n_batches=0, pairs_per_batch=35_000_000,
+                    dedup_channels=true, provenance=Dict())
+
+Plan a simulation and pack regions into balanced alignment batches without writing intermediate
+FASTQ files. Writes `loci.tsv`, `loci.bed`, `regions.tsv`, `tiling.tsv`, `batch_plan.tsv`,
+`batches.tsv` and `simulate.toml` to `outdir`. Each `(L, batch)` in `batches.tsv` is then
+aligned and scanned directly in memory by `align_and_scan_batch`.
+"""
+function plan_simulation(fa::IndexedFasta, loci::AbstractVector{Locus}, outdir::AbstractString;
+                         read_lengths::AbstractVector{<:Integer}, fragment_lengths::AbstractVector{<:Integer},
+                         step::Integer=1, orientation::AbstractString="both",
+                         qual::Char='I', checksum::Bool=true,
+                         n_batches::Integer=0, pairs_per_batch::Integer=35_000_000,
+                         dedup_channels::Bool=true, provenance::AbstractDict=Dict{String,Any}())
+    isempty(loci) && error("no loci to simulate")
+    Ls = check_lengths("read lengths", read_lengths)
+    Fs = check_lengths("fragment lengths", fragment_lengths)
+    step >= 1 || throw(ArgumentError("step must be >= 1"))
+    orients = parse_orientation(orientation)
+    fmax = maximum(Fs)
+    validate_loci(fa, loci, fmax)
+    regions = merge_regions(loci, fmax)
+    validate_loci(fa, regions, fmax)
+    length(regions) < length(loci) &&
+        @info "Merged $(length(loci)) loci into $(length(regions)) simulation regions" merged = [r.id for r in regions if occursin(',', r.query)]
+
+    mkpath(outdir)
+    sha = checksum ? (@info("Computing SHA-256 of $(fa.path)"); file_sha256(fa.path)) : "not computed"
+
+    @info "Planning $(length(regions)) regions" read_lengths = join(Ls, ",") fragment_lengths = join(Fs, ",") step orientation dedup_channels threads = Threads.nthreads()
+    n_orient = length(orients)
+    results = Vector{Vector{TileSummary}}(undef, length(regions))
+    Threads.@threads :dynamic for k in eachindex(regions)
+        region = regions[k]
+        chromlen = chrom_length(fa, region.chrom)
+        rs, re = sim_region(region, fmax, chromlen)
+        bad = non_acgt_prefix(fetch_seq(fa, region.chrom, rs, re))
+        rows = TileSummary[]
+        sizehint!(rows, length(Ls) * length(Fs))
+        for L in Ls
+            append!(rows, count_region_tiles(region, bad, rs, chromlen, L, Fs, step, n_orient))
+        end
+        results[k] = rows
+    end
+    all_rows = reduce(vcat, results)
+
+    bp = plan_batches(regions, all_rows, Ls, Fs; n_batches, pairs_per_batch, dedup_channels)
+    write_loci(joinpath(outdir, "loci.tsv"), loci)
+    write_loci_bed(joinpath(outdir, "loci.bed"), loci)
+    write_loci(joinpath(outdir, "regions.tsv"), regions)
+    write_tiling(joinpath(outdir, "tiling.tsv"), all_rows)
+    write_batch_plan(joinpath(outdir, "batch_plan.tsv"), joinpath(outdir, "batches.tsv"),
+                     regions, bp.batch_of_region, bp.manifest)
+
+    owned_map = Dict(string(L) => (dedup_channels ? owned_fragment_lengths(Ls, L, Fs) : Fs) for L in Ls)
+    aligned_per_L = Dict(string(L) => sum((m.n_pairs for m in bp.manifest if m.L == L); init=0) for L in Ls)
+    meta = Dict{String,Any}(
+        "unimap" => Dict("version" => string(pkgversion(@__MODULE__)), "git_commit" => git_commit(),
+                         "created" => string(now()), "julia" => string(VERSION)),
+        "reference" => Dict("fasta" => abspath(fa.path), "sha256" => sha),
+        "grid" => Dict("read_lengths" => Ls, "fragment_lengths" => Fs, "step" => step,
+                       "orientation" => orientation, "quality_char" => string(qual),
+                       "dedup_channels" => dedup_channels,
+                       "owned_fragment_lengths" => owned_map),
+        "output" => Dict("n_loci" => length(loci), "n_regions" => length(regions),
+                         "n_batches" => length(unique(bp.batch_of_region)),
+                         "n_pairs_per_L" => Dict(string(L) => sum(r.n_pairs for r in all_rows if r.L == L) for L in Ls),
+                         "n_aligned_pairs_per_L" => aligned_per_L,
+                         "read_name_format" => "regionID|chrom|fragStart0|F|orient"),
+        "provenance" => provenance,
+    )
+    open(io -> TOML.print(io, meta), joinpath(outdir, "simulate.toml"), "w")
+    @info "Planned simulation" outdir total_pairs = sum(r -> r.n_pairs, all_rows) aligned_pairs = sum(values(aligned_per_L)) batches = length(unique(bp.batch_of_region))
+    return (; rows=all_rows, bp...)
 end

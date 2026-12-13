@@ -242,6 +242,36 @@ end
     @test_throws ErrorException write_align_script(out; index="x", aligner_args="--no-unal")
 end
 
+@testset "channel deduplication, O(1) N-prefix, and batch planning" begin
+    Ls = [50, 100, 150]
+    Fs = [50, 75, 100, 125, 150, 250, 500]
+    @test owned_fragment_lengths(Ls, 50, Fs) == [50, 75, 100, 125, 150, 250, 500]
+    @test owned_fragment_lengths(Ls, 100, Fs) == [75, 100, 125, 150, 250, 500]
+    @test owned_fragment_lengths(Ls, 150, Fs) == [125, 150, 250, 500]
+    @test isempty(owned_fragment_lengths([100, 150], 150, [50, 80]))
+
+    fa = IndexedFasta(FASTA)
+    seq = fetch_seq(fa, "chr2", 9_850, 10_200)
+    bad = non_acgt_prefix(seq)
+    for F in (40, 60, 100), L in (30, 50, 100)
+        m = min(L, F)
+        for i in 1:(length(seq) - F + 1)
+            @test fragment_has_n(bad, i, F, m) == fragment_has_n(seq, i, F, m)
+        end
+    end
+
+    loci = [Locus("p$k", "chr1", 10_000k, 10_000k + 400 + 200k, '+', 0, 0, "", "", "") for k in 1:5]
+    pdir = joinpath(DIR, "planned")
+    pl = plan_simulation(fa, loci, pdir; read_lengths=[50, 100], fragment_lengths=[40, 50, 80, 120],
+                         step=5, orientation="plus", n_batches=2, dedup_channels=true, checksum=false)
+    @test isfile(joinpath(pdir, "batch_plan.tsv")) && isfile(joinpath(pdir, "batches.tsv"))
+    @test !isdir(joinpath(pdir, "fastq"))
+    meta = UniMap.TOML.parsefile(joinpath(pdir, "simulate.toml"))
+    @test meta["output"]["n_aligned_pairs_per_L"]["100"] < meta["output"]["n_pairs_per_L"]["100"]
+    @test UniMap.clamp_u16(Int32(70_000)) == typemax(UInt16)
+    @test UniMap.clamp_u16(Int32(42)) == UInt16(42)
+end
+
 @testset "pair classification" begin
     M = UniMap.Mate
     refs = ["chrA", "chrB"]
@@ -295,7 +325,8 @@ if have_aligner
     run(pipeline(`bash $script`; stdout=devnull))
     @test isfile(joinpath(sim, "aln", "sim_L50.bam"))
 
-    res = score_simulation(sim)
+    cuts = [0, 2, 5, 10, 20, 30]
+    res = score_simulation(sim; cutoffs=cuts)
     for f in ("misplacement_summary", "bleed_matrix", "misplaced_sites")
         @test isfile(joinpath(sim, "scores", "$f.parquet"))
     end
@@ -303,7 +334,6 @@ if have_aligner
     @test res.tracks == zpath && isdir(zpath)
     s, b = res.summary, res.bleed
     rows(tbl, pred) = [i for i in eachindex(first(tbl)) if pred(i)]
-    cuts = [0, 2, 5, 10, 20, 30]
     function track_at(z, id, F, c, x)
         tr = locus_track(z, id; L=50, F, mapq_cutoff=c)
         i = x - tr.start0 + 1
@@ -371,7 +401,7 @@ if have_aligner
         run(`samtools view -b -o $(joinpath(shard_dir, "sim_L50_$k.bam")) $sam`)
         rm(sam)
     end
-    rs = score_simulation(sim; bam_dir=shard_dir, out=joinpath(dir, "scores_shards"))
+    rs = score_simulation(sim; bam_dir=shard_dir, out=joinpath(dir, "scores_shards"), cutoffs=cuts)
     zs = UniMap.Zarr.zopen(rs.tracks; consolidated=true)
     for a in ("n_simulated", "n_correct", "n_ectopic")
         @test zs[a][:] == z[a][:]
@@ -403,6 +433,106 @@ if have_aligner
     a = locus_track(z1, "dupA"; L=50, F=200, mapq_cutoff=0)
     b1 = locus_track(z1, "dupA_ov"; L=50, F=200, mapq_cutoff=0)
     @test a.n_correct[end-499:end] == b1.n_correct[1:500] && a.n_simulated[end-499:end] == b1.n_simulated[1:500]
+
+    # Fused streaming, channel deduplication, 3-stage MAPQ>=2 pre-filter, and direct TarZarrStore
+    @testset "streaming align-batch, 3-stage pre-filter, channel dedup, and TarZarrStore" begin
+        dir2 = mktempdir()
+        cA = copy(chrA)
+        cB = copy(chrB)
+        # Inverted exact duplicate on chrB and a palindrome + tandem near-duplicate on chrA
+        rc_vec(v) = [Dict('A'=>'T','C'=>'G','G'=>'C','T'=>'A','N'=>'N')[c] for c in reverse(v)]
+        cB[45_001:46_500] = rc_vec(cA[210_001:211_500])
+        half_pal = cA[230_001:230_100]
+        cA[230_001:230_200] = vcat(half_pal, rc_vec(half_pal))
+        tandem = copy(cA[250_001:250_080])
+        tandem[25] = tandem[25] == 'A' ? 'C' : 'A'
+        tandem[60] = tandem[60] == 'G' ? 'T' : 'G'
+        cA[250_221:250_300] = tandem
+        cB[55_001:55_040] .= 'N'
+
+        fa2_path = joinpath(dir2, "g2.fa")
+        write_fasta_with_fai(fa2_path, ["chrA" => String(cA), "chrB" => String(cB)])
+        idx2 = joinpath(dir2, "g2")
+        run(pipeline(`bowtie2-build -q $fa2_path $idx2`; stdout=devnull))
+        fa2 = IndexedFasta(fa2_path)
+
+        # Scrambled locus order + merged region (uniq + uniq_ov) to exercise slab buffering
+        loci2 = [
+            mk("nearB",   "chrB", 29_500, 32_500),
+            mk("uniq",    "chrA", 20_000, 22_000),
+            mk("dupA",    "chrA", 49_500, 51_500),
+            mk("uniq_ov", "chrA", 22_050, 23_500),
+            mk("invA",    "chrA", 209_600, 211_900),
+            mk("pal",     "chrA", 229_800, 230_500),
+            mk("tandem",  "chrA", 249_800, 250_600),
+            mk("nearA",   "chrA", 79_500, 82_500),
+            mk("dupB",    "chrA", 149_500, 151_500),
+            mk("nblk",    "chrB", 54_800, 55_300),
+        ]
+        Ls2 = [40, 80]
+        Fs2 = [30, 40, 60, 80, 150, 300]
+
+        base2 = joinpath(dir2, "base")
+        simulate(fa2, loci2, base2; read_lengths=Ls2, fragment_lengths=Fs2, step=5, orientation="both", checksum=false)
+        run(pipeline(`bash $(write_align_script(base2; index=idx2, threads=4))`; stdout=devnull))
+        r_base_all = score_simulation(base2; out=joinpath(base2, "scores_all"), cutoffs=[0, 2, 10])
+        r_base_210 = score_simulation(base2; out=joinpath(base2, "scores_210"), cutoffs=[2, 10])
+
+        # A) Unfiltered streaming + channel dedup + TarZarrStore matches baseline at [0, 2, 10]
+        nopref = joinpath(dir2, "nopref")
+        plan_simulation(fa2, loci2, nopref; read_lengths=Ls2, fragment_lengths=Fs2, step=5,
+                        orientation="both", n_batches=3, dedup_channels=true, checksum=false)
+        for L in Ls2, b in ("001", "002", "003")
+            align_and_scan_batch(nopref; L, batch=b, index=idx2, threads=2, prefilter=false)
+        end
+        r_np = score_simulation(nopref; cutoffs=[0, 2, 10], tar_zarr=true)
+        @test endswith(r_np.tracks, "mappability.zarr.tar") && isfile(r_np.tracks)
+        unp_np = mktempdir(dir2)
+        run(`tar -xf $(r_np.tracks) -C $unp_np`)
+        z_ba = UniMap.Zarr.zopen(r_base_all.tracks; consolidated=true)
+        z_np = UniMap.Zarr.zopen(joinpath(unp_np, "mappability.zarr"); consolidated=true)
+        @test eltype(z_np["n_ectopic"]) == UInt16
+        for arr in ("n_simulated", "n_correct", "n_ectopic", "L", "F", "mapq_cutoff")
+            @test z_np[arr][:] == z_ba[arr][:]
+        end
+        @test isequal(r_np.summary, r_base_all.summary)
+        @test Set(zip(r_np.bleed...)) == Set(zip(r_base_all.bleed...))
+        @test Set(zip(r_np.sites...)) == Set(zip(r_base_all.sites...))
+
+        # B) Full 3-stage pre-filter + channel dedup + TarZarrStore matches baseline at MAPQ>=[2, 10]
+        pref = joinpath(dir2, "pref")
+        plan_simulation(fa2, loci2, pref; read_lengths=Ls2, fragment_lengths=Fs2, step=5,
+                        orientation="both", n_batches=3, dedup_channels=true, checksum=false)
+        tot_owned = tot_ties = tot_se = tot_pe = 0
+        for L in Ls2, b in ("001", "002", "003")
+            st = align_and_scan_batch(pref; L, batch=b, index=idx2, threads=2, prefilter=true)
+            tot_owned += st.total_pairs
+            tot_ties += st.n_exact_ties
+            tot_se += st.n_se_unique
+            tot_pe += st.n_pe_aligned
+        end
+        @test tot_ties > 0 && tot_se > 0 && tot_pe < tot_owned
+        @test_throws ErrorException score_simulation(pref; cutoffs=[0, 2])
+
+        r_pf = score_simulation(pref; tar_zarr=true)   # default cutoffs = [2, 10]
+        unp_pf = mktempdir(dir2)
+        run(`tar -xf $(r_pf.tracks) -C $unp_pf`)
+        z_b2 = UniMap.Zarr.zopen(r_base_210.tracks; consolidated=true)
+        z_pf = UniMap.Zarr.zopen(joinpath(unp_pf, "mappability.zarr"); consolidated=true)
+        for arr in ("n_simulated", "n_correct", "n_ectopic", "L", "F", "mapq_cutoff")
+            @test z_pf[arr][:] == z_b2[arr][:]
+        end
+        @test isequal(r_pf.summary, r_base_210.summary)
+        @test Set(zip(r_pf.bleed...)) == Set(zip(r_base_210.bleed...))
+
+        # C) CLI `unimap run` single-command end-to-end
+        rundir = joinpath(dir2, "cli_run")
+        loci_path = write_loci(joinpath(dir2, "loci2.tsv"), loci2[1:3])
+        @test UniMap.main(["run", "-f", fa2_path, "-l", loci_path, "-x", idx2, "-o", rundir,
+                           "-L", "40,80", "-F", "40,80,150", "--step", "10", "--orientation", "plus",
+                           "-t", "2", "--no-checksum"]) == 0
+        @test isdir(joinpath(rundir, "scores", "mappability.zarr"))
+    end
 end
 end
 
