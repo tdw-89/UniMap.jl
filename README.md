@@ -190,8 +190,8 @@ Caveats for the ex-map rate and the log ratio:
 Storing counts rather than ratios keeps later steps exact. To weight by a run's
 fragment-length distribution, sum the counts across fragment lengths with the run's
 fragment shares (normalised to sum to 1) and then divide; never average log ratios.
-[docs/probability_model.md](docs/probability_model.md) formalises how the counts relate to
-recall and precision of real coverage, and which assumptions that needs.
+[docs/probability_model.md](docs/probability_model.md) lists the notation and measured,
+observed, and latent variables for downstream modelling of real coverage.
 
 **Choosing a cutoff**: in `misplacement_summary`, find the lowest cutoff where
 `frac_wrong_kept` is below about 1%, then check that Pr(map-back) is still acceptable
