@@ -108,3 +108,48 @@ Unobserved quantities that govern real read generation, cross-mapping, and measu
 | $E_{\ell', i}$ | disaggregated bleed | Per-base simulated ectopic coverage at base $i$ contributed specifically by origin locus $\ell'$ ($\sum_{\ell' \in \mathcal{L}} E_{\ell', i} = E_i$) |
 
 *(Other real-world departures from error-free reference simulation — such as sample-vs-reference SNPs/indels/SVs and per-read sequencing errors — are treated as unmodeled misspecification unless explicitly simulated.)*
+
+---
+
+## 7. Concise model: recall and precision per locus
+
+Sections 1–6 reduce to three counts per locus, $N_\ell, C_\ell, E_\ell$ (all in
+`misplacement_summary`), plus the library's insert-size distribution.
+
+**1. Collapse channels.** Fix $Q$ and the library's $L$, and average over the $F$ grid, with
+$w_{r,k}$ the share of $\hat p_r(f)$ binned to $F_k$:
+
+$$\tilde N_\ell = \sum_k w_{r,k}\, N_\ell^{(F_k)}, \qquad
+\tilde C_\ell = \sum_k w_{r,k}\, C_\ell^{(F_k)}, \qquad
+\tilde E_\ell = \sum_k w_{r,k}\, E_\ell^{(F_k)}$$
+
+**2. Score the locus.** True positives are $\tilde C_\ell$, false negatives
+$\tilde N_\ell - \tilde C_\ell$, and false positives $\tilde E_\ell$:
+
+$$\mathrm{Recall}_\ell = \frac{\tilde C_\ell}{\tilde N_\ell}, \qquad
+\mathrm{Precision}_\ell = \frac{\tilde C_\ell}{\tilde C_\ell + \tilde E_\ell}$$
+
+**3. Apply to real data.** If fragments arise at a uniform rate $\alpha_{r,\ell}$ (per simulated
+fragment) at $\ell$ and at the loci bleeding into it, the kept count over the whole locus satisfies
+
+$$\mathbb{E}[M_r(\ell)] = \alpha_{r,\ell}\,(\tilde C_{r,\ell} + \tilde E_{r,\ell})
+= \alpha_{r,\ell}\,\tilde N_{r,\ell}\,\frac{\mathrm{Recall}_{r,\ell}}{\mathrm{Precision}_{r,\ell}}$$
+
+Solving for $\alpha_{r,\ell}$ in each library gives the enrichment estimate:
+
+$$\hat\theta_\ell = \frac{M_{\mathrm{ChIP}}(\ell)\,/\,[d_{\mathrm{ChIP}}\,(\tilde C + \tilde E)_{\mathrm{ChIP},\ell}]}
+{M_{\mathrm{Input}}(\ell)\,/\,[d_{\mathrm{Input}}\,(\tilde C + \tilde E)_{\mathrm{Input},\ell}]}$$
+
+**What was trimmed**
+
+| Variables | Treatment |
+|---|---|
+| $W_\ell, B_\ell, U_\ell$ | Combined as false negatives, $N_\ell - C_\ell$; useful only to diagnose *why* recall is low |
+| $W_{\ell' \to \ell}$, $W_{\ell',b,q}$, $E_{\ell',i}$, $\kappa_\ell$ | Dropped by assuming equal signal and copy number across loci; needed only to reweight bleed by origin |
+| $R_i, e_i, \eta_i$ | Per-base analogues: $R_i$ is recall, and precision is $C_i/(C_i+E_i) = R_i/(R_i+e_i)$ |
+| $S_\ell$ | Ignored; near assembly gaps, use $N_\ell + S_\ell$ as the recall denominator |
+| $X_{r,i}$ | Assumed 0, so precision covers **within-panel** bleed only and is optimistic if off-panel repeats map in |
+| $\phi_r$ | Affects the uncertainty of $\hat\theta_\ell$, not recall or precision |
+
+Recall is conditional on $F \le X$ (the aligner limit). Precision is undefined when
+$\tilde C_\ell + \tilde E_\ell = 0$; exclude such loci, and treat low-recall loci with caution.
