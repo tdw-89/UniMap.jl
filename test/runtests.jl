@@ -383,6 +383,113 @@ if have_aligner
     @test occursin("max_places = 4", read(joinpath(dir, "cli", "matches.toml"), String))
 end
 
+if Sys.which("samtools") !== nothing
+@testset "count reads" begin
+    rng = MersenneTwister(12)
+    dna(n) = String(rand(rng, collect("ACGT"), n))
+    dir = mktempdir()
+    a, b, x = collect(dna(5000)), collect(dna(4000)), collect(dna(1500))
+    b[1001:1500] = a[2001:2500]                                     # exact copy
+    b[2501:2800] = collect(revcomp(String(a[2101:2400])))           # inverted copy
+    b[3701:3900] = collect(revcomp(String(a[2501:2700])))           # inverted copy outside all loci
+    x[201:400] = a[2301:2500]                                       # copy on a chromosome that can be excluded
+    a[2701:2900] = a[2001:2200]                                     # copies within one locus, one of them inverted
+    a[3001:3100] = collect(revcomp(String(a[2301:2400])))
+    near = b[3001:3200]; near[90] = near[90] == 'A' ? 'C' : 'A'
+    a[3601:3800] = near                                             # copy with one different letter
+    genome = Dict("c1" => String(a), "c2" => String(b), "x" => String(x))
+    chroms = ["c1", "c2", "x"]
+    fasta = joinpath(dir, "c.fa")
+    write_fasta_with_fai(fasta, [c => genome[c] for c in chroms])
+    loci = [Locus("fwd", "c1", 1900, 3900, '+', 2050, 3800, "fwd", "", ""), Locus("rev", "c1", 1950, 3300, '-', 2000, 3150, "rev", "", ""),
+            Locus("far", "c2", 900, 3300, '-', 1000, 3200, "far", "", ""), Locus("edge", "c2", 0, 700, '+', 100, 700, "edge", "", "")]
+    L, flank, most, block, shift = 30, 350, 6, 130, 20
+    find_matches(IndexedFasta(fasta), loci, joinpath(dir, "m"); read_lengths=[L, 45], flank, max_places=most, checksum=false)
+
+    # Reads whose 5' window starts at `p`: trimmed, longer, soft-clipped or with a deletion
+    placed = Dict{Tuple{String,Int,Int},Vector{Int}}()              # (chromosome, start, strand) => mapping qualities
+    sam = ["@SQ\tSN:$c\tLN:$(length(genome[c]))" for c in chroms]
+    for i in 1:30_000
+        c = rand(rng, chroms)
+        p, strand, q = rand(rng, 10:length(genome[c])-L-10), rand(rng, 0:1), rand(rng, (0, 1, 2, 30))
+        # Bases the alignment covers, and CIGAR in 5' to 3' order
+        span, cigar = rand(rng, ((L, ["$(L)M"]), (L - 2, ["$(L - 2)M"]), (L + 3, ["$(L + 3)M"]), (L, ["10M", "2D", "$(L - 12)M"]),
+                                 (L - 4, ["4S", "$(L - 4)M"]), (L - 5, ["$(L - 5)M", "5S"])))
+        first_clip = startswith(cigar[1], "4S") ? 4 : 0
+        start0 = strand == 0 ? p + first_clip : p + L - first_clip - span
+        n = sum(parse(Int, o[1:end-1]) for o in cigar if !endswith(o, "D"))
+        flag = 16strand + rand(rng, (0, 0, 0, 0, 0x100, 0x400, 0x800))
+        push!(sam, join(("r$i", flag, c, start0 + 1, q, join(strand == 0 ? cigar : reverse(cigar)), "*", 0, 0, "A"^n, "I"^n), '\t'))
+        flag < 0x100 && push!(get!(() -> Int[], placed, (c, p, strand)), q)
+    end
+    push!(sam, "u\t4\t*\t0\t0\t*\t*\t0\t0\tACGT\tIIII")
+    bam = joinpath(dir, "r.bam")
+    to_bam(lines, path) = (write(path * ".sam", join(lines, '\n') * '\n'); run(pipeline(`samtools view -b -o $path $path.sam`; stderr=devnull)))
+    to_bam(sam, bam)
+
+    # Brute force, by the sequence of each read
+    read_at(c, p, strand) = (w = genome[c][p+1:p+L]; strand == 0 ? w : revcomp(w))
+    n_places, n_reads = Dict{String,Int}(), Dict{String,Int}()
+    on_x = Set{String}()
+    for c in chroms, p in 0:length(genome[c])-L, strand in 0:1
+        w = read_at(c, p, strand)
+        n_places[w] = get(n_places, w, 0) + 1
+        n_reads[w] = get(n_reads, w, 0) + length(get(placed, (c, p, strand), Int[]))
+        c == "x" && push!(on_x, w)
+    end
+    function expected(l, min_run, exclude)
+        n = length(genome[l.chrom])
+        site = l.strand == '+' ? l.gene_start0 : l.gene_end0 - 1
+        block_at(m) = floor(Int, (l.strand == '+' ? m - site : site - m) / block)
+        where_is(p, strand) = block_at(strand == 0 ? p + shift : p + L - 1 - shift)
+        out = Dict(block_at(m) => zeros(Int, 5) for m in max(0, l.start0 - flank):min(n, l.end0 + flank)-1)
+        scanned = Set(p for o in loci if o.chrom == l.chrom for p in max(0, o.start0 - flank - L + 1):min(o.end0 + flank - 1, n - L))
+        is_unique(p) = p in scanned && n_places[read_at(l.chrom, p, 0)] == 1
+        for p in scanned
+            is_unique(p) || continue
+            lo = hi = p
+            while is_unique(lo - 1); lo -= 1; end
+            while is_unique(hi + 1); hi += 1; end
+            hi - lo + 1 > min_run || continue
+            for strand in 0:1
+                v = get(out, where_is(p, strand), nothing)
+                v === nothing || (v[1] += 1; v[2] += count(>=(2), get(placed, (l.chrom, p, strand), Int[])))
+            end
+        end
+        home = Dict{String,Int}()                                   # read => block, preferring 0, 1, 2, ... then -1, -2, ...
+        for p in max(0, l.start0 - L + 1):min(l.end0 - 1, n - L), strand in 0:1
+            w, k = read_at(l.chrom, p, strand), where_is(p, strand)
+            (haskey(out, k) && 2 <= n_places[w] <= most && !(exclude && w in on_x)) || continue
+            home[w] = argmin(j -> j >= 0 ? j : 1000 - j, (k, get(home, w, k)))
+        end
+        for (w, k) in home
+            out[k][3:5] .+= (1, n_places[w], n_reads[w])
+        end
+        return out
+    end
+    for (min_run, exclude) in ((nothing, false), (0, true), (200, false))
+        t = count_reads(joinpath(dir, "m"), bam, joinpath(dir, "n"); L, block, shift, min_run, exclude_chroms=exclude ? ["x"] : String[])
+        for l in loci
+            rows = findall(==(l.id), t.locus_id)
+            found = Dict(Int(t.block[r]) => Int[t.unique_positions[r], t.unique_reads[r], t.shared_positions[r], t.shared_places[r], t.shared_reads[r]] for r in rows)
+            @test length(found) == length(rows) && found == expected(l, something(min_run, L), exclude)
+        end
+        @test sum(t.shared_reads) > 1000 && sum(t.unique_reads) > 1000
+    end
+    # Tables can be read back, and mistakes are caught
+    @test UniMap.main(["count", "-m", joinpath(dir, "m"), "-b", bam, "-o", joinpath(dir, "cli"), "-L", "30", "--block", "130",
+                       "--shift", "20", "--exclude-chroms", "x"]) == 0
+    again = count_reads(joinpath(dir, "m"), bam, joinpath(dir, "n"); L, block, shift, exclude_chroms=["x"])
+    @test UniMap.read_table(joinpath(dir, "cli", "block_counts.parquet")) == again
+    @test_throws "choose one" count_reads(joinpath(dir, "m"), bam, joinpath(dir, "n"))
+    bad = joinpath(dir, "bad.bam")
+    to_bam(replace.(sam, "SN:c2\tLN:4000" => "SN:c2\tLN:4001"), bad)
+    @test_throws "4001 bp long" count_reads(joinpath(dir, "m"), bad, joinpath(dir, "n"); L)
+    to_bam([sam[1:3]; "p\t1\tc1\t100\t30\t30M\t*\t0\t0\t$("A"^30)\t$("I"^30)"], bad)
+    @test_throws "read pairs" count_reads(joinpath(dir, "m"), bad, joinpath(dir, "n"); L)
+end
+end
+
 @testset "align + score (synthetic genome)" begin
     rng = MersenneTwister(7)
     dir = mktempdir()

@@ -4,7 +4,7 @@ using ArgParse
 import Blosc
 using CodecZlib
 using Dates
-using Parquet: write_parquet
+using Parquet: write_parquet, read_parquet, Tables
 using SHA
 using TOML
 using XAM: BAM
@@ -16,7 +16,7 @@ export parse_int_list, parse_orientation, canonical_read_length, owned_fragment_
        fragment_starts, non_acgt_prefix, fragment_has_n, read_name, parse_read_name, TileSummary,
        simulate, plan_batches, plan_simulation,
        write_align_script, align_and_scan_batch, run_unimap,
-       find_matches, score_simulation, locus_track, map_back, ectopic_rate, log2_ratio,
+       find_matches, count_reads, score_simulation, locus_track, map_back, ectopic_rate, log2_ratio,
        view_mappability
 
 include("grid.jl")
@@ -27,6 +27,7 @@ include("align.jl")
 include("score.jl")
 include("batch.jl")
 include("matches.jl")
+include("count.jl")
 include("cli.jl")
 
 # GLMakie is loaded only when the viewer is used, so the CLI and HPC runs never pay for it.

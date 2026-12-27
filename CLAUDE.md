@@ -14,7 +14,7 @@ behind the counts. `docs/simulation_findings.md` records measured parameter choi
 julia --project -e 'using Pkg; Pkg.instantiate()'                 # setup (Julia >= 1.12)
 julia --project -e 'using Pkg; Pkg.test(julia_args=["-t", "4"])'  # full test suite
 julia -t 4 --project test/runtests.jl                             # faster: run tests without Pkg.test
-julia -t 8 --project -m UniMap <command> --help                   # CLI (loci|plan|align-batch|run|simulate|align-script|score|matches|view)
+julia -t 8 --project -m UniMap <command> --help                   # CLI (loci|plan|align-batch|run|simulate|align-script|score|matches|count|view)
 ```
 
 - All tests are in `test/runtests.jl`, one top-level `@testset "UniMap"` with nested testsets, and
@@ -57,6 +57,9 @@ single-end reads of the loci match exactly, and which starts are unique in loci 
 with the same `ntHash` tables as Stage A but confirms every hit base by base (ntHash repeats itself every 64
 bases, so longer windows do collide), and records places instead of yes/no. Neighbouring starts whose matches
 move together are stored as one segment. Its loci starts follow the same rule as `fragment_starts` at step 1.
+**`count.jl`** (`count` / `count_reads`) reads those tables back and counts one real single-end library in blocks around each
+start site. It is the only code that sees a sample. It identifies a read by the L-base window at its 5' end, and counts
+shared reads at all their places together.
 
 Invariants that span files:
 

@@ -28,6 +28,9 @@ function cli_settings()
         "matches"
             help = "find where else in the genome single-end reads of the loci match exactly (no aligner needed)"
             action = :command
+        "count"
+            help = "count one library's reads (BAM) in the unique and shared sequence found by `matches`"
+            action = :command
         "view"
             help = "interactive 3-D viewer of per-base mappability (GLMakie window)"
             action = :command
@@ -89,6 +92,39 @@ function cli_settings()
         "--no-checksum"
             help = "skip SHA-256 of the reference FASTA"
             action = :store_true
+    end
+
+    @add_arg_table! s["count"] begin
+        "--matches", "-m"
+            help = "output directory of `unimap matches`"
+            required = true
+        "--bam", "-b"
+            help = "single-end reads aligned to the same reference; any order, no index needed"
+            required = true
+        "--out", "-o"
+            help = "output directory"
+            required = true
+        "--read-length", "-L"
+            help = "read length to use, if the matches hold several"
+            arg_type = Int
+        "--block"
+            help = "block size (bp)"
+            arg_type = Int
+            default = 1000
+        "--shift"
+            help = "count each read this far (bp) in from its 5' end: half the typical fragment length"
+            arg_type = Int
+            default = 75
+        "--min-run"
+            help = "use only unique runs of more than this many read starts (default: the read length)"
+            arg_type = Int
+        "--mapq"
+            help = "minimum mapping quality of unique reads"
+            arg_type = Int
+            default = 2
+        "--exclude-chroms"
+            help = "leave out shared reads with a match on these chromosomes (comma-separated), e.g. chrX,chrY"
+            default = ""
     end
 
     @add_arg_table! s["plan"] begin
@@ -462,6 +498,11 @@ function cmd_matches(args)
                  checksum=!args["no-checksum"], provenance)
 end
 
+cmd_count(args) =
+    count_reads(args["matches"], args["bam"], args["out"]; L=args["read-length"], block=args["block"], shift=args["shift"],
+                min_run=args["min-run"], min_mapq=args["mapq"], provenance=Dict{String,Any}("command" => "count"),
+                exclude_chroms=String.(split(args["exclude-chroms"], ','; keepempty=false)))
+
 function cmd_simulate(args)
     fa = IndexedFasta(args["fasta"])
     loci = load_loci(args, fa)
@@ -514,6 +555,8 @@ function (@main)(argv)
         cmd_score(sub)
     elseif cmd == "matches"
         cmd_matches(sub)
+    elseif cmd == "count"
+        cmd_count(sub)
     elseif cmd == "view"
         path = sub["zarr"]
         endswith(rstrip(path, '/'), ".zarr") || (path = joinpath(path, "scores", "mappability.zarr"))

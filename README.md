@@ -289,6 +289,37 @@ unimap matches -f ref.fa -l loci.tsv -o matches/ -L 50
 - **Cost:** one pass over the genome per 180 Mb of loci and flanks. For 1,501 gorilla genes with 50 kb flanks
   (124 Mb) it took about a minute on 6 threads.
 
+### `unimap count`
+
+Counts the reads of one real library around each gene's start site, using the tables from `unimap matches`.
+Reads that occur once in the genome and reads shared between a few places are counted separately. This is the only
+command that looks at a sample.
+
+```sh
+unimap count -m matches/ -b sample.bam -o counts/sample
+```
+
+| option | default | |
+|---|---|---|
+| `-m/--matches` | required | output directory of `unimap matches` |
+| `-b/--bam` | required | single-end reads aligned to the same reference; any order, no index needed |
+| `-o/--out` | required | output directory |
+| `-L/--read-length` | | needed only if the matches hold several read lengths |
+| `--block` | 1000 | block size (bp) |
+| `--shift` | 75 | count each read this far in from its 5' end: half the typical fragment length |
+| `--min-run` | read length | use only unique stretches of more than this many read starts |
+| `--mapq` | 2 | minimum mapping quality of unique reads (2 suits bowtie2) |
+| `--exclude-chroms` | | leave out shared reads with a match on these chromosomes, e.g. `chrX,chrY` |
+
+- **Shared reads are counted at all their places together.** The aligner picks one of several equal places at random,
+  so its choice says nothing, but the total is still informative. It belongs to all copies jointly, not to this gene.
+- **Short unique stretches are skipped.** A single different letter makes a stretch of exactly one read
+  length. If the sample doesn't have that letter, its reads go to the wrong copy.
+- **Remove PCR duplicates first**, or mark them. Marked duplicates are skipped, as are secondary and failed alignments.
+- **Include some ordinary genes.** What one block should hold at an average level is best measured in genes
+  that are unique throughout, so put some in the loci given to `matches`.
+- **Cost:** 24 seconds and 1.7 GB of memory for 50 million reads and 1,501 gorilla genes.
+
 ### `unimap view`
 | option | default | |
 |---|---|---|
@@ -353,7 +384,21 @@ other commands, including runs on the cluster, don't need it or a display.
 | `scanned.bed` | what was scanned. A read overlapping these intervals that is not in `unique_runs` is not unique (or has an N). |
 | `loci.tsv`, `matches.toml` | loci used; settings and reference checksum |
 
-A read start is the leftmost base of the read, whichever strand it is on, and a locus's starts are those of
+**`count` output directory**
+| file | contents |
+|---|---|
+| `block_counts.parquet` | per locus × block: `unique_positions, unique_reads, shared_positions, shared_places, shared_reads` (described below) |
+| `count.toml` | library, read totals and settings |
+
+Block 0 is the first `--block` bp of the gene and block -1 the stretch just before its start site, so blocks follow
+the direction of the gene. They cover the locus and the flanks scanned by `matches`. A read whose middle falls outside them is left out. A position is one read start on one
+strand, so a 1 kb block has 2,000. `unique_positions` of these occur once in the genome (in long enough stretches)
+and received `unique_reads`. `shared_positions` have 2 to `max_places` places, `shared_places` in total, which together
+received `shared_reads`. Only positions inside the locus itself can be shared, because `matches` doesn't list places for the flanks.
+If a read occurs several times in one locus, it is counted once, in the first block it occurs in going from the start site into
+the gene, or else going upstream. Shared counts can therefore be added up over blocks.
+
+In the tables of `matches`, a read start is the leftmost base of the read, whichever strand it is on, and a locus's starts are those of
 all reads overlapping it. In `shared_places`, `n_starts` neighbouring starts from `segment_start0` share one
 row per other place, given by `chrom`, `start0` and `strand`. Start `segment_start0 + k` matches `start0 + k`
 if `strand` is `+`, and `start0 - k`, reverse complemented, if it is `-`. `n_places` counts the read's own place too.

@@ -355,7 +355,8 @@ function find_matches(fa::IndexedFasta, loci::AbstractVector{Locus}, outdir::Abs
     meta = Dict{String,Any}(
         "unimap" => Dict("version" => string(pkgversion(@__MODULE__)), "git_commit" => git_commit(),
                          "created" => string(now()), "julia" => string(VERSION)),
-        "reference" => Dict("fasta" => abspath(fa.path), "sha256" => sha),
+        "reference" => Dict("fasta" => abspath(fa.path), "sha256" => sha,
+                            "chromosomes" => Dict(c => chrom_length(fa, c) for c in unique!([[l.chrom for l in loci]; shared.chrom]))),
         "matches" => Dict("layout" => "single-end", "read_lengths" => Ls, "flank" => flank, "max_places" => max_places),
         "output" => Dict("n_loci" => length(loci), "n_scanned_bp" => sum(r -> r[3] - r[2], regions)),
         "provenance" => provenance,
