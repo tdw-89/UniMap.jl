@@ -98,7 +98,9 @@ Expected full-panel cost with these settings is in section 8.
 - Analysis: `scripts/analyze_subsets.jl`.
 
 **bowtie2 MAPQ plateaus.** In these data, results are identical within the groups {0, 1},
-{2, 3, 5}, {8, 10, 20, 30} and {40}, so only one value per group matters.
+{2, 3, 5}, {8, 10, 20, 30} and {40}, so only one value per group matters. **This holds for perfect
+reads only.** In real reads, one error can take a read from MAPQ 30 to 7 (section 11), so scores at
+MAPQ >= 10 do not describe data filtered at MAPQ >= 30.
 
 **All three sub-panels pooled.** Misplaced % (wrong / kept), map-back (correct / simulated) and
 ectopic / kept are fragment-level, with typical-run fragment weights. The last column is
@@ -298,7 +300,8 @@ a cluster, split `align.sh` by read length and by batches of regions (not yet im
 
 ## 9. Caveats
 
-- Reads are error-free; real misplacement at MAPQ >= 2 will be higher. Untested.
+- Reads are error-free. With realistic errors, misplacement at MAPQ >= 2 is higher but still rare
+  (section 11).
 - Sub-panels were stratified by dS, not uniformly random; genes > 60 kb were excluded.
 - Only bowtie2 with default end-to-end settings was tested. MAPQ plateaus are aligner-specific.
 - The ex-map rate and log2 ratio depend on which loci are in the panel (see README and
@@ -310,8 +313,8 @@ a cluster, split `align.sh` by read length and by batches of regions (not yet im
 
 ## 10. Open questions / next steps
 
-1. SNP and sequencing-error sensitivity (e.g. 0.1-1% substitutions, realistic quality
-   strings): does MAPQ >= 2 still keep misplacement low?
+1. Errors were tested as evenly spread, high-quality substitutions (section 11). Still open: gaps,
+   low-quality read ends, and real differences between the sample and the reference.
 2. Off-panel sources: simulate the off-panel destination sites from `misplaced_sites` as extra
    origins, to measure the ectopic input the panel currently misses (section 7).
 3. Batching in `align-script` (regions x read lengths) for the full panel on a cluster.
@@ -320,7 +323,40 @@ a cluster, split `align.sh` by read length and by batches of regions (not yet im
    UniMap (currently done in the ad-hoc analysis scripts), with coverage weights for per-base
    tracks and fragment weights for per-locus summaries.
 
-## 11. Reproducing
+## 11. Sequencing errors (2026-12-27)
+
+`scripts/error_sensitivity.jl` aligns the same fragments with and without errors. Gorilla autosomes,
+131,160 fragments of 150-350 bp: 1,000 random loci of the full run (60 fragments each) and 593 recently
+duplicated genes (120 each). Gorilla Input reads mismatch the reference at 0.24% of bases, the
+animals' own variants included, so 0.25% is the realistic rate and 1% a pessimistic one.
+
+**Pairs placed correctly at or above the cutoff (%):**
+
+| MAPQ >= | loci | L=60: perfect | 0.25% | 1% | L=150: perfect | 0.25% | 1% |
+|---|---|---|---|---|---|---|---|
+| 2 | random | 94.5 | 94.5 | 94.2 | 96.0 | 96.0 | 95.9 |
+| 2 | duplicates | 15.4 | 15.3 | 15.1 | 23.8 | 23.8 | 23.5 |
+| 10 | random | 93.1 | 93.0 | 92.3 | 93.8 | 93.8 | 93.3 |
+| 10 | duplicates | 9.9 | 9.7 | 8.8 | 9.9 | 10.0 | 9.3 |
+| 30 | random | 93.1 | 91.6 | 86.4 | 93.8 | 90.6 | 88.1 |
+| 30 | duplicates | 9.9 | 8.6 | 6.3 | 9.9 | 7.2 | 5.1 |
+
+- **MAPQ >= 2 and >= 10: perfect reads are good enough.** At 0.25%, no locus changed by more than 0.07
+  (on a 0-1 scale). An error misleads only if it hits a base that differs between copies and turns it
+  into the other copy's base.
+- **Misplacement rises but stays rare.** In duplicates at MAPQ >= 2, wrongly placed pairs go from 0.19% to
+  0.55% of those kept (L=60), and from 0 to 0.14% (L=150). At 1% errors they reach 1.8-2.0%.
+- **MAPQ >= 30: perfect reads are too optimistic.** At 0.25% and L=150, 85 of 1,000 random loci changed by
+  more than 0.1. A perfect read with a near-match elsewhere gets MAPQ 30; with one error, typically 7.
+- **Variants placed at random** (0.2% of bases, the same for every read) also matter little. Real ones are not
+  random: single bases that tell gorilla copies apart are missing from both animals far more often than
+  other bases (12.5% against 1.2%). Only real reads show that.
+- **Cost.** Pre-filtering needs perfect reads. Without it, the gorilla run would have aligned 2.3 times as many
+  reads.
+
+Not covered: gaps, low-quality read ends, sex chromosomes, and reads from outside the loci.
+
+## 12. Reproducing
 
 Data and scripts live under `test/test_data/` (git-ignored; copy elsewhere to keep them).
 Run from the repository root unless noted.

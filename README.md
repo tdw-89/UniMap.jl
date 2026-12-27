@@ -252,7 +252,7 @@ The streaming batch path eliminates intermediate FASTQ and BAM files and cuts `b
 | `-s/--sim` | required | `plan` or `simulate` output directory |
 | `--bam-dir` | `SIM/aln` | holds `.scan.gz` shards (`sim_L{L}[_*].scan.gz`) or BAMs (`sim_L{L}[_*].bam`) |
 | `-o/--out` | `SIM/scores` | |
-| `--cutoffs` | `2,10` | fragment MAPQ cutoffs (Bowtie2's distinct `MAPQ >= 2` plateaus) |
+| `--cutoffs` | `2,10` | fragment MAPQ cutoffs; for perfect reads, 10 and 30 give the same counts. Real reads filtered at 30 lose more than these scores say ([details](docs/simulation_findings.md)) |
 | `--tolerance` | 0 | bp |
 | `--frag-mapq` | `min` | `min` or `max` |
 | `-L/--read-lengths` | all | score a subset |
@@ -472,5 +472,5 @@ duplicated and near-duplicated loci.
 
 - Aggregated plots across loci
 - Per-run weighting by observed fragment-length histograms and read-length quantiles
-- SNP/error sensitivity runs, calling of unique segments with RepeatMasker filtering, and
+- Calling of unique segments with RepeatMasker filtering, and
   ATAC and bisulfite modes
