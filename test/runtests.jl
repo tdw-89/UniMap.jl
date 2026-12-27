@@ -299,6 +299,90 @@ have_aligner = all(x -> Sys.which(x) !== nothing, ("bowtie2", "bowtie2-build", "
 have_aligner || @warn "bowtie2/bowtie2-build/samtools not on PATH; skipping alignment tests"
 
 if have_aligner
+@testset "exact matches" begin
+    rng = MersenneTwister(11)
+    dna(n) = String(rand(rng, collect("ACGT"), n))
+    dir = mktempdir()
+    a, b = collect(dna(6000)), collect(dna(5000))
+    b[1001:1600] = a[2001:2600]                                     # exact copy
+    b[3001:3400] = collect(revcomp(String(a[2201:2600])))           # inverted copy of part of it
+    near = a[4001:4400]; near[200] = near[200] == 'A' ? 'C' : 'A'
+    b[2001:2400] = near                                             # copy with one different letter
+    a[5001:5300] = a[5301:5600]                                     # tandem copy
+    unit = dna(90)
+    for i in 0:7; b[4001+90i:4090+90i] = collect(unit); end         # more places than are listed
+    a[4301:4305] .= 'N'
+    # Two 80-base windows that differ but have the same ntHash: bases 64 apart are swapped
+    twin = collect(dna(80)); twin[5], twin[69] = 'A', 'C'
+    a[1:80] = twin
+    twin[5], twin[69] = 'C', 'A'
+    b[4901:4980] = twin
+    genome = Dict("c1" => String(a), "c2" => String(b))
+    fasta = joinpath(dir, "m.fa")
+    write_fasta_with_fai(fasta, ["c1" => genome["c1"][1:2100] * lowercase(genome["c1"][2101:2300]) * genome["c1"][2301:end],
+                                 "c2" => genome["c2"]])
+    fa = IndexedFasta(fasta)
+    hash_of(s) = (h = UInt64[]; UniMap.each_window((i, x) -> push!(h, x), Vector{UInt8}(s), 80); only(h))
+    @test hash_of(genome["c1"][1:80]) == hash_of(genome["c2"][4901:4980]) && genome["c1"][1:80] != genome["c2"][4901:4980]
+    @test hash_of(genome["c1"][1:80]) == hash_of(revcomp(genome["c1"][1:80]))
+
+    mk(id, chrom, s, e) = Locus(id, chrom, s, e, '+', s, e, id, "", "")
+    loci = [mk("left", "c1", 0, 300), mk("dup", "c1", 1900, 2700), mk("rest", "c1", 3900, 5800),
+            mk("copies", "c2", 900, 3500), mk("repeat", "c2", 3900, 5000)]
+    # Brute force: all places of the window at a start, as (chromosome, start, strand)
+    function places(chrom, p, m)
+        w = genome[chrom][p+1:p+m]
+        occursin('N', w) && return Tuple{String,Int,String}[]
+        r = revcomp(w)
+        return [(c, q, genome[c][q+1:q+m] == w ? "+" : "-") for c in ("c1", "c2") for q in 0:length(genome[c])-m
+                if genome[c][q+1:q+m] == w || genome[c][q+1:q+m] == r]
+    end
+    flank, most = 400, 4
+    out = joinpath(dir, "matches")
+    res = find_matches(fa, loci, out; read_lengths=[30, 80], flank, max_places=most, checksum=false)
+    for m in (30, 80)
+        u, s = res.unique_runs, res.shared
+        is_unique(c, p) = any(k -> u.L[k] == m && u.chrom[k] == c && u.start0[k] <= p < u.end0[k], eachindex(u.L))
+        ok_unique, ok_places, ok_summary = Bool[], Bool[], Bool[]
+        for (k, l) in enumerate(loci)
+            n = length(genome[l.chrom])
+            truth = Dict(p => places(l.chrom, p, m) for p in max(0, l.start0 - flank - m + 1):min(l.end0 + flank - 1, n - m))
+            append!(ok_unique, [is_unique(l.chrom, p) == (length(v) == 1) for (p, v) in truth])
+            mine = UniMap.overlapping_starts(l.start0, l.end0, m, n)
+            for p in mine
+                rows = [j for j in eachindex(s.L) if s.L[j] == m && s.locus_id[j] == l.id &&
+                        s.segment_start0[j] <= p < s.segment_start0[j] + s.n_starts[j]]
+                found = [(s.chrom[j], s.start0[j] + (s.strand[j] == "+" ? 1 : -1) * (p - s.segment_start0[j]), s.strand[j]) for j in rows]
+                v = truth[p]
+                expected = 2 <= length(v) <= most ? filter(!=((l.chrom, p, "+")), v) : empty(v)
+                push!(ok_places, sort(found) == sort(expected) && all(==(length(v)), s.n_places[rows]))
+            end
+            row = only(j for j in eachindex(res.summary.L) if res.summary.L[j] == m && res.summary.locus_id[j] == l.id)
+            c = [length(truth[p]) for p in mine]
+            push!(ok_summary, (res.summary.n_starts[row], res.summary.n_unique[row], res.summary.n_shared[row],
+                               res.summary.n_many[row], res.summary.n_skipped_N[row]) ==
+                              (length(c), count(==(1), c), count(x -> 2 <= x <= most, c), count(>(most), c), count(==(0), c)))
+        end
+        @test all(ok_unique)
+        @test all(ok_places)
+        @test all(ok_summary)
+    end
+    @test sum(res.summary.n_many) > 0 && sum(res.summary.n_skipped_N) > 0 && "-" in res.shared.strand
+    @test length(res.shared.L) < 100                                # neighbouring starts are joined
+    # One pass per region gives the same tables as one pass for all
+    @test length(UniMap.match_batches(UniMap.match_regions(fa, loci, flank), 1)) > 1
+    @test find_matches(fa, loci, joinpath(dir, "m2"); read_lengths=[30, 80], flank, max_places=most,
+                       batch_bp=1, checksum=false) == res
+    @test all(isfile, joinpath.(out, ["unique_runs.parquet", "shared_places.parquet", "match_summary.parquet",
+                                      "scanned.bed", "loci.tsv", "matches.toml"]))
+    @test_throws ArgumentError find_matches(fa, loci, out; read_lengths=[30], max_places=1)
+
+    write_loci(joinpath(dir, "l.tsv"), loci)
+    @test UniMap.main(["matches", "-f", fasta, "-l", joinpath(dir, "l.tsv"), "-o", joinpath(dir, "cli"), "-L", "30",
+                       "--flank", "400", "--max-places", "4", "--no-checksum"]) == 0
+    @test occursin("max_places = 4", read(joinpath(dir, "cli", "matches.toml"), String))
+end
+
 @testset "align + score (synthetic genome)" begin
     rng = MersenneTwister(7)
     dir = mktempdir()
@@ -435,6 +519,26 @@ if have_aligner
     @test a.n_correct[end-499:end] == b1.n_correct[1:500] && a.n_simulated[end-499:end] == b1.n_simulated[1:500]
 
     # Fused streaming, channel deduplication, 3-stage MAPQ>=2 pre-filter, and direct TarZarrStore
+    @testset "exact matches agree with bowtie2" begin
+        # F = L gives single-end reads. Without the pre-filter, bowtie2 judges every read itself: it should
+        # place with MAPQ >= 2 exactly those that `find_matches` calls unique.
+        one = joinpath(dir, "single")
+        run_unimap(IndexedFasta(fasta), loci, one; index=joinpath(dir, "g"), read_lengths=[50], fragment_lengths=[50],
+                   step=1, cutoffs=[2], prefilter=false, checksum=false)
+        u = find_matches(IndexedFasta(fasta), loci, joinpath(dir, "matches"); read_lengths=[50], flank=0,
+                         checksum=false).unique_runs
+        same = map(loci) do l
+            t = locus_track(joinpath(one, "scores", "mappability.zarr"), l.id; L=50, F=50, mapq_cutoff=2)
+            covering = zeros(Int, length(l))
+            for k in eachindex(u.chrom), p in u.start0[k]:u.end0[k]-1
+                u.chrom[k] == l.chrom || continue
+                covering[max(1, p - l.start0 + 1):min(length(l), p + 50 - l.start0)] .+= 1
+            end
+            covering == t.n_correct && (l.id == "uniq") == (t.n_correct == t.n_simulated)
+        end
+        @test all(same)
+    end
+
     @testset "streaming align-batch, 3-stage pre-filter, channel dedup, and TarZarrStore" begin
         dir2 = mktempdir()
         cA = copy(chrA)

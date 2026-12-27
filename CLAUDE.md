@@ -14,7 +14,7 @@ behind the counts. `docs/simulation_findings.md` records measured parameter choi
 julia --project -e 'using Pkg; Pkg.instantiate()'                 # setup (Julia >= 1.12)
 julia --project -e 'using Pkg; Pkg.test(julia_args=["-t", "4"])'  # full test suite
 julia -t 4 --project test/runtests.jl                             # faster: run tests without Pkg.test
-julia -t 8 --project -m UniMap <command> --help                   # CLI (loci|plan|align-batch|run|simulate|align-script|score|view)
+julia -t 8 --project -m UniMap <command> --help                   # CLI (loci|plan|align-batch|run|simulate|align-script|score|matches|view)
 ```
 
 - All tests are in `test/runtests.jl`, one top-level `@testset "UniMap"` with nested testsets, and
@@ -51,6 +51,12 @@ or `run` on a single machine) and the legacy file-based path (`simulate → alig
    chunk-aligned `16_384`-position slabs (`write_read_length_tracks!`), and writes Zstd-compressed
    Zarr v2 arrays (`Zarr.ZstdCompressor(level=3)`, lock-free across threads) either to
    `mappability.zarr` or directly into `mappability.zarr.tar` (`TarZarrStore`, `--tar-zarr`).
+
+Separate from that pipeline, **`matches.jl`** (`matches` / `find_matches`) lists where else in the genome
+single-end reads of the loci match exactly, and which starts are unique in loci and flanks. It scans the FASTA
+with the same `ntHash` tables as Stage A but confirms every hit base by base (ntHash repeats itself every 64
+bases, so longer windows do collide), and records places instead of yes/no. Neighbouring starts whose matches
+move together are stored as one segment. Its loci starts follow the same rule as `fragment_starts` at step 1.
 
 Invariants that span files:
 

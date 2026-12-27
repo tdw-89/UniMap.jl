@@ -261,6 +261,34 @@ The streaming batch path eliminates intermediate FASTQ and BAM files and cuts `b
 
 Denominators are rebuilt from the reference using `O(1)` non-ACGT prefix sums and checked against `tiling.tsv`. Per-base tracks are assembled in chunk-aligned `16,384`-position slabs and compressed lock-free across threads with `Zarr.ZstdCompressor(level=3)`.
 
+### `unimap matches`
+
+Lists where else in the genome single-end reads could have come from. The scores above say how often a
+read from a position maps back. This says which other places have exactly the same sequence, and also covers the
+sequence around each locus. It needs no aligner or index, and doesn't use a `plan` or `simulate` directory.
+
+```sh
+unimap matches -f ref.fa -l loci.tsv -o matches/ -L 50
+```
+
+| option | default | |
+|---|---|---|
+| `-f/--fasta` | required | reference FASTA (`.fai` needed) |
+| `-l/--loci` | | `loci.tsv` or `.bed`; or use `-a` and `-g` (plus flank options) instead |
+| `-o/--out` | required | output directory |
+| `-L/--read-lengths` | required | single-end read lengths, comma-separated |
+| `--flank` | 50000 | also report unique sequence this far on each side of every locus |
+| `--max-places` | 10 | list the places only for reads with at most this many in the genome (2-100) |
+| `--batch-mb` | 180 | sequence looked up per pass over the genome; lower it to save memory (180 needs about 4 GB) |
+| `--no-checksum` | | skip the SHA-256 of the FASTA |
+
+- **Exact matches only.** A read with a near-identical copy elsewhere, one base different, counts as unique.
+  bowtie2 also places such error-free reads with MAPQ ≥ 2, so "unique" here means the same as in the scores at that cutoff
+  (tested on a synthetic genome). Sequencing errors and real variants can still mislead it.
+- **Single-end only for now.** A read pair can be unique when each of its reads isn't.
+- **Cost:** one pass over the genome per 180 Mb of loci and flanks. For 1,501 gorilla genes with 50 kb flanks
+  (124 Mb) it took about a minute on 6 threads.
+
 ### `unimap view`
 | option | default | |
 |---|---|---|
@@ -315,6 +343,21 @@ other commands, including runs on the cluster, don't need it or a display.
 | `bleed_matrix.parquet` | one row per origin × destination × L × F × cutoff: `origin_locus`, `dest_locus` (another target locus, or `elsewhere`), `n_fragments`. Not written if nothing was misplaced. |
 | `misplaced_sites.parquet` | one row per origin × 1 kb destination bin × fragment MAPQ: where wrong-locus pairs landed. Not written if nothing was misplaced. |
 | `score.toml` | reference checksum, bowtie2 version and arguments, scoring settings |
+
+**`matches` output directory**
+| file | contents |
+|---|---|
+| `unique_runs.parquet` | `chrom, L, F, start0, end0`: every read start in `start0:end0-1` occurs once in the genome. Covers loci and flanks. |
+| `shared_places.parquet` | where the reads of a locus also match, for reads with 2 to `max_places` places (described below) |
+| `match_summary.parquet` | per locus × L: `n_starts, n_unique, n_shared, n_many, n_skipped_N` |
+| `scanned.bed` | what was scanned. A read overlapping these intervals that is not in `unique_runs` is not unique (or has an N). |
+| `loci.tsv`, `matches.toml` | loci used; settings and reference checksum |
+
+A read start is the leftmost base of the read, whichever strand it is on, and a locus's starts are those of
+all reads overlapping it. In `shared_places`, `n_starts` neighbouring starts from `segment_start0` share one
+row per other place, given by `chrom`, `start0` and `strand`. Start `segment_start0 + k` matches `start0 + k`
+if `strand` is `+`, and `start0 - k`, reverse complemented, if it is `-`. `n_places` counts the read's own place too.
+For single-end reads `F` equals `L`; the column is there for read pairs. Tables with no rows are not written.
 
 ### `mappability.zarr`
 

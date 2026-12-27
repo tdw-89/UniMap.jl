@@ -25,6 +25,9 @@ function cli_settings()
         "score"
             help = "classify aligned simulated pairs (from .scan.gz shards or BAMs); write Zarr tracks and Parquet summaries"
             action = :command
+        "matches"
+            help = "find where else in the genome single-end reads of the loci match exactly (no aligner needed)"
+            action = :command
         "view"
             help = "interactive 3-D viewer of per-base mappability (GLMakie window)"
             action = :command
@@ -45,6 +48,47 @@ function cli_settings()
             help = "MAPQ cutoff shown first by the track and boxplot views"
             arg_type = Int
             default = 2
+    end
+
+    @add_arg_table! s["matches"] begin
+        "--fasta", "-f"
+            help = "reference FASTA (with samtools .fai index)"
+            required = true
+        "--loci", "-l"
+            help = "loci TSV from `unimap loci`, or a BED of loci (used as-is)"
+        "--annotation", "-a"
+            help = "GFF3 or GTF; alternative to --loci (requires --genes)"
+        "--genes", "-g"
+            help = "IDs to resolve against --annotation (file or comma-separated)"
+        "--upstream"
+            help = "flank upstream of the TSS (bp), with --annotation"
+            arg_type = Int
+            default = 1500
+        "--downstream"
+            help = "flank downstream of the TES (bp), with --annotation"
+            arg_type = Int
+            default = 1500
+        "--out", "-o"
+            help = "output directory"
+            required = true
+        "--read-lengths", "-L"
+            help = "comma-separated single-end read lengths, e.g. 50,75"
+            required = true
+        "--flank"
+            help = "also report unique sequence this far (bp) on each side of every locus"
+            arg_type = Int
+            default = 50_000
+        "--max-places"
+            help = "list the matching places of reads with at most this many in the genome (2-$MAX_LISTED_PLACES)"
+            arg_type = Int
+            default = 10
+        "--batch-mb"
+            help = "sequence (Mb) looked up per pass over the genome; lower it to save memory (180 needs about 4 GB)"
+            arg_type = Int
+            default = 180
+        "--no-checksum"
+            help = "skip SHA-256 of the reference FASTA"
+            action = :store_true
     end
 
     @add_arg_table! s["plan"] begin
@@ -405,6 +449,19 @@ function cmd_run(args)
                tar_zarr=args["tar-zarr"], checksum=!args["no-checksum"], provenance)
 end
 
+function cmd_matches(args)
+    fa = IndexedFasta(args["fasta"])
+    loci = load_loci(args, fa)
+    provenance = Dict{String,Any}("command" => "matches",
+        "loci_source" => something(args["loci"], args["annotation"]),
+        "genes" => something(args["genes"], ""),
+        "upstream" => args["upstream"], "downstream" => args["downstream"])
+    find_matches(fa, loci, args["out"];
+                 read_lengths=parse_int_list(args["read-lengths"]), flank=args["flank"],
+                 max_places=args["max-places"], batch_bp=args["batch-mb"] * 1_000_000,
+                 checksum=!args["no-checksum"], provenance)
+end
+
 function cmd_simulate(args)
     fa = IndexedFasta(args["fasta"])
     loci = load_loci(args, fa)
@@ -455,6 +512,8 @@ function (@main)(argv)
         cmd_align_script(sub)
     elseif cmd == "score"
         cmd_score(sub)
+    elseif cmd == "matches"
+        cmd_matches(sub)
     elseif cmd == "view"
         path = sub["zarr"]
         endswith(rstrip(path, '/'), ".zarr") || (path = joinpath(path, "scores", "mappability.zarr"))
