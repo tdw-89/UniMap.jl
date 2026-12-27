@@ -28,6 +28,7 @@ include("score.jl")
 include("batch.jl")
 include("matches.jl")
 include("count.jl")
+include("startsites/StartSites.jl")
 include("cli.jl")
 
 # GLMakie is loaded only when the viewer is used, so the CLI and HPC runs never pay for it.

@@ -31,6 +31,9 @@ function cli_settings()
         "count"
             help = "count one library's reads (BAM) in the unique and shared sequence found by `matches`"
             action = :command
+        "start-sites"
+            help = "ChIP levels at the start sites of recent duplicates, from one settings file (runs `matches` and `count`)"
+            action = :command
         "view"
             help = "interactive 3-D viewer of per-base mappability (GLMakie window)"
             action = :command
@@ -99,7 +102,7 @@ function cli_settings()
             help = "output directory of `unimap matches`"
             required = true
         "--bam", "-b"
-            help = "single-end reads aligned to the same reference; any order, no index needed"
+            help = "reads aligned to the same reference, single-end or paired; any order, no index needed"
             required = true
         "--out", "-o"
             help = "output directory"
@@ -122,9 +125,24 @@ function cli_settings()
             help = "minimum mapping quality of unique reads"
             arg_type = Int
             default = 2
+        "--max-fragment"
+            help = "of read pairs, use fragments up to this long (bp)"
+            arg_type = Int
+            default = 500
         "--exclude-chroms"
             help = "leave out shared reads with a match on these chromosomes (comma-separated), e.g. chrX,chrY"
             default = ""
+    end
+
+    @add_arg_table! s["start-sites"] begin
+        "study"
+            help = "settings file (TOML); see docs/start_sites.md"
+            required = true
+        "--steps"
+            help = "comma-separated steps to run: genes, matches, count, check, levels (default: all)"
+        "--force"
+            help = "run steps again even if they were done with the same settings"
+            action = :store_true
     end
 
     @add_arg_table! s["plan"] begin
@@ -500,7 +518,7 @@ end
 
 cmd_count(args) =
     count_reads(args["matches"], args["bam"], args["out"]; L=args["read-length"], block=args["block"], shift=args["shift"],
-                min_run=args["min-run"], min_mapq=args["mapq"], provenance=Dict{String,Any}("command" => "count"),
+                min_run=args["min-run"], min_mapq=args["mapq"], max_fragment=args["max-fragment"], provenance=Dict{String,Any}("command" => "count"),
                 exclude_chroms=String.(split(args["exclude-chroms"], ','; keepempty=false)))
 
 function cmd_simulate(args)
@@ -557,6 +575,9 @@ function (@main)(argv)
         cmd_matches(sub)
     elseif cmd == "count"
         cmd_count(sub)
+    elseif cmd == "start-sites"
+        steps = sub["steps"] === nothing ? StartSites.STEPS : strip.(split(sub["steps"], ','; keepempty=false))
+        StartSites.run_study(sub["study"]; steps, force=sub["force"])
     elseif cmd == "view"
         path = sub["zarr"]
         endswith(rstrip(path, '/'), ".zarr") || (path = joinpath(path, "scores", "mappability.zarr"))

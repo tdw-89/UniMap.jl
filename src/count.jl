@@ -1,7 +1,8 @@
 # ---- Counting one library's reads in the unique and shared sequence that `matches` found ----
 #
 # A read is identified by the L-base window that starts at its 5' end, and by its strand. Reads that were
-# trimmed by a few bases therefore still line up with the tables of `matches`.
+# trimmed by a few bases therefore still line up with the tables of `matches`. A read pair counts as one read,
+# its read 1; the other end is not used.
 
 """What `find_matches` wrote for one read length. `lengths` holds the chromosome lengths of its reference."""
 struct MatchTables{S<:NamedTuple}
@@ -108,12 +109,15 @@ function clipped(rec::BAM.Record)
 end
 
 """
-    library_reads(bam, wanted, L, min_mapq) -> (LibraryReads, stats)
+    library_reads(bam, wanted, lengths, L, min_mapq, max_fragment) -> (LibraryReads, stats)
 
 Read a whole BAM once, in any order and without an index, and keep the reads whose L-base window starts in
 `wanted`. Skips unmapped, secondary, supplementary, failed and duplicate-flagged records.
+
+Of read pairs, it keeps read 1 of proper pairs with a fragment of `L` to `max_fragment` bp. Pairs with the same
+fragment count once, whether or not PCR duplicates were marked.
 """
-function library_reads(bam::AbstractString, wanted::Dict{String,Vector{Int}}, lengths::Dict{String,Int}, L::Int, min_mapq::Int)
+function library_reads(bam::AbstractString, wanted::Dict{String,Vector{Int}}, lengths::Dict{String,Int}, L::Int, min_mapq::Int, max_fragment::Int)
     reader = BAM.Reader(open(bam))
     names, lens = reader.refseqnames, reader.refseqlens
     for (c, n) in lengths
@@ -123,17 +127,26 @@ function library_reads(bam::AbstractString, wanted::Dict{String,Vector{Int}}, le
     end
     bounds = [get(wanted, c, Int[]) for c in names]
     confident, uncertain = [Int[] for _ in names], [Int[] for _ in names]
+    fragments = [Tuple{Int,Int,Bool,Int}[] for _ in names]          # of pairs: start, width, uncertain, key of read 1
     by_length = zeros(Int, 1000)
-    n_records = n_duplicates = n_used = n_confident = 0
+    n_records = n_duplicates = n_used = n_confident = n_single = n_paired = n_unsuitable = 0
     rec = BAM.Record()
     try
         while !eof(reader)
             read!(reader, rec)
             n_records += 1
             fl = BAM.flags(rec)
-            fl & 0x1 == 0 || error("$bam holds read pairs; `unimap count` only handles single-end reads for now")
+            paired = fl & 0x1 != 0
+            paired ? (n_paired += 1) : (n_single += 1)
+            n_single > 0 && n_paired > 0 && error("$bam mixes single reads and read pairs")
+            paired && fl & 0x40 == 0 && continue
             n_duplicates += fl & 0xf04 == 0x400
             fl & 0xf04 == 0 || continue
+            width = paired ? abs(Int(BAM.templength(rec))) : 0
+            if paired && (fl & 0x2 == 0 || !(L <= width <= max_fragment))
+                n_unsuitable += 1
+                continue
+            end
             n_used += 1
             n_confident += BAM.mappingquality(rec) >= min_mapq
             by_length[clamp(BAM.seqlength(rec), 1, 1000)] += 1
@@ -142,20 +155,42 @@ function library_reads(bam::AbstractString, wanted::Dict{String,Vector{Int}}, le
             before, after = clipped(rec)
             reverse = fl & 0x10 != 0
             start0 = BAM.position(rec) - 1
-            p = reverse ? start0 + BAM.alignlength(rec) + after - L : start0 - before
-            isodd(searchsortedlast(bounds[r], p)) || continue
-            push!(BAM.mappingquality(rec) >= min_mapq ? confident[r] : uncertain[r], 2p + reverse)
+            stop0 = start0 + BAM.alignlength(rec)
+            p = reverse ? stop0 + after - L : start0 - before
+            is_wanted(p) = isodd(searchsortedlast(bounds[r], p))
+            sure = BAM.mappingquality(rec) >= min_mapq
+            if paired
+                # Another copy of the fragment may have its read 1 at the other end, so either end being wanted will do;
+                # then which copy is kept doesn't depend on the loci
+                fragment = reverse ? stop0 - width : start0
+                (is_wanted(p) || is_wanted(reverse ? fragment : fragment + width - L)) || continue
+                push!(fragments[r], (fragment, width, !sure, 2p + reverse))
+            else
+                is_wanted(p) || continue
+                push!(sure ? confident[r] : uncertain[r], 2p + reverse)
+            end
         end
     finally
         close(reader)
     end
-    n_used == 0 && error("$bam has no usable reads")
+    n_used == 0 && error("$bam has no usable reads" * (n_paired > 0 ? ": no proper pairs of $L to $max_fragment bp" : ""))
+    n_repeated = 0
+    for r in eachindex(names)
+        # Sorted, so that of equal fragments a confidently placed one comes first
+        n = length(sort!(fragments[r]))
+        unique!(x -> (x[1], x[2]), fragments[r])
+        n_repeated += n - length(fragments[r])
+        for (_, _, unsure, key) in fragments[r]
+            push!(unsure ? uncertain[r] : confident[r], key)
+        end
+    end
     median_length = findfirst(>=(n_used / 2), cumsum(by_length))
     abs(median_length - L) > 0.1L &&
         @warn "Most reads are not close to the read length of the matches; the counts may be off" bam median_length L
     per_chrom(v) = Dict(names[i] => sort!(v[i]) for i in eachindex(names) if !isempty(v[i]))
-    return LibraryReads(per_chrom(confident), per_chrom(uncertain)),
-           (; n_records, n_duplicates, n_used, n_confident, median_length)
+    stats = (; n_records, n_duplicates, n_used, n_confident, median_length)
+    n_paired > 0 && (stats = (; stats..., n_unsuitable_pairs=n_unsuitable, n_repeated_fragments=n_repeated))
+    return LibraryReads(per_chrom(confident), per_chrom(uncertain)), stats
 end
 
 """Keys in `reads[chrom]` with a read start in `[a, b)`."""
@@ -276,11 +311,15 @@ function count_shared!(rows::NamedTuple, b::Blocks, l::Locus, t::MatchTables, re
 end
 
 """
-    count_reads(matches_dir, bam, outdir; L, block=1000, shift=75, min_run=L, min_mapq=2, exclude_chroms, provenance)
+    count_reads(matches_dir, bam, outdir; L, block=1000, shift=75, min_run=L, min_mapq=2, max_fragment=500,
+                exclude_chroms, provenance)
 
-Count one library's single-end reads around the start site of every locus, in blocks of `block` bp, separately
+Count one library's reads around the start site of every locus, in blocks of `block` bp, separately
 for sequence that occurs once in the genome and for sequence shared between a few places. `matches_dir` is the
 output of [`find_matches`](@ref); `bam` holds real reads aligned to the same reference, in any order.
+
+A read pair counts as one read of `L` bases, starting where its read 1 starts, if its fragment is `L` to
+`max_fragment` bp long. Pairs with the same fragment count once.
 
 - Unique reads need a mapping quality of at least `min_mapq`, and a unique run of more than `min_run` starts. A
   single-letter difference between two copies makes a run of `L` starts, which the default skips.
@@ -291,7 +330,7 @@ Writes `block_counts.parquet` and `count.toml` to `outdir`, and returns the tabl
 """
 function count_reads(matches_dir::AbstractString, bam::AbstractString, outdir::AbstractString;
                      L::Union{Nothing,Integer}=nothing, block::Integer=1000, shift::Integer=75,
-                     min_run::Union{Nothing,Integer}=nothing, min_mapq::Integer=2,
+                     min_run::Union{Nothing,Integer}=nothing, min_mapq::Integer=2, max_fragment::Integer=500,
                      exclude_chroms::AbstractVector{<:AbstractString}=String[],
                      provenance::AbstractDict=Dict{String,Any}())
     block > 0 || throw(ArgumentError("block must be positive"))
@@ -302,7 +341,7 @@ function count_reads(matches_dir::AbstractString, bam::AbstractString, outdir::A
     unknown = setdiff(exclude, keys(t.lengths))
     isempty(unknown) || @warn "No locus or match is on these excluded chromosomes" chromosomes = join(sort!(collect(unknown)), ", ")
     @info "Reading $bam"
-    seconds = @elapsed ((reads, stats) = library_reads(bam, wanted_starts(t, run_limit), t.lengths, t.L, Int(min_mapq)))
+    seconds = @elapsed ((reads, stats) = library_reads(bam, wanted_starts(t, run_limit), t.lengths, t.L, Int(min_mapq), Int(max_fragment)))
     @info "Read library" seconds = round(seconds; digits=1) stats...
 
     parts = Vector{typeof(new_block_counts())}(undef, length(t.loci))
@@ -326,7 +365,7 @@ function count_reads(matches_dir::AbstractString, bam::AbstractString, outdir::A
         "matches" => Dict("dir" => abspath(matches_dir), "reference_sha256" => t.sha256),
         "library" => Dict("bam" => abspath(bam), (string(k) => v for (k, v) in pairs(stats))...),
         "count" => Dict("read_length" => t.L, "block" => block, "shift" => shift, "min_run" => run_limit,
-                        "min_mapq" => min_mapq, "exclude_chroms" => sort!(collect(exclude))),
+                        "min_mapq" => min_mapq, "max_fragment" => max_fragment, "exclude_chroms" => sort!(collect(exclude))),
         "provenance" => provenance,
     )
     open(io -> TOML.print(io, meta), joinpath(outdir, "count.toml"), "w")

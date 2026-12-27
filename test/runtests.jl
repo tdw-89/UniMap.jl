@@ -429,15 +429,19 @@ if Sys.which("samtools") !== nothing
 
     # Brute force, by the sequence of each read
     read_at(c, p, strand) = (w = genome[c][p+1:p+L]; strand == 0 ? w : revcomp(w))
-    n_places, n_reads = Dict{String,Int}(), Dict{String,Int}()
+    n_places = Dict{String,Int}()
     on_x = Set{String}()
     for c in chroms, p in 0:length(genome[c])-L, strand in 0:1
         w = read_at(c, p, strand)
         n_places[w] = get(n_places, w, 0) + 1
-        n_reads[w] = get(n_reads, w, 0) + length(get(placed, (c, p, strand), Int[]))
         c == "x" && push!(on_x, w)
     end
-    function expected(l, min_run, exclude)
+    function expected(l, min_run, exclude, placed)
+        n_reads = Dict{String,Int}()
+        for ((c, p, strand), q) in placed
+            w = read_at(c, p, strand)
+            n_reads[w] = get(n_reads, w, 0) + length(q)
+        end
         n = length(genome[l.chrom])
         site = l.strand == '+' ? l.gene_start0 : l.gene_end0 - 1
         block_at(m) = floor(Int, (l.strand == '+' ? m - site : site - m) / block)
@@ -463,19 +467,49 @@ if Sys.which("samtools") !== nothing
             home[w] = argmin(j -> j >= 0 ? j : 1000 - j, (k, get(home, w, k)))
         end
         for (w, k) in home
-            out[k][3:5] .+= (1, n_places[w], n_reads[w])
+            out[k][3:5] .+= (1, n_places[w], get(n_reads, w, 0))
         end
         return out
     end
-    for (min_run, exclude) in ((nothing, false), (0, true), (200, false))
-        t = count_reads(joinpath(dir, "m"), bam, joinpath(dir, "n"); L, block, shift, min_run, exclude_chroms=exclude ? ["x"] : String[])
+    function check_counts(bam, placed, min_run, exclude; kw...)
+        t = count_reads(joinpath(dir, "m"), bam, joinpath(dir, "n"); L, block, shift, min_run, exclude_chroms=exclude ? ["x"] : String[], kw...)
         for l in loci
             rows = findall(==(l.id), t.locus_id)
             found = Dict(Int(t.block[r]) => Int[t.unique_positions[r], t.unique_reads[r], t.shared_positions[r], t.shared_places[r], t.shared_reads[r]] for r in rows)
-            @test length(found) == length(rows) && found == expected(l, something(min_run, L), exclude)
+            @test length(found) == length(rows) && found == expected(l, something(min_run, L), exclude, placed)
         end
         @test sum(t.shared_reads) > 1000 && sum(t.unique_reads) > 1000
     end
+    for (min_run, exclude) in ((nothing, false), (0, true), (200, false))
+        check_counts(bam, placed, min_run, exclude)
+    end
+
+    # Read pairs: read 1 of proper pairs of a usable size, each fragment once however often and from whichever end it was read
+    fragments = Dict{Tuple{String,Int,Int},Vector{NTuple{3,Int}}}() # (chromosome, start, width) => (unsure, window start, strand)
+    paired = sam[1:3]
+    for i in 1:40_000
+        c, strand, q = rand(rng, chroms), rand(rng, 0:1), rand(rng, (0, 1, 2, 30))
+        width = rand(rng, (25, 29, 30, 45, 80, 81))
+        start0 = rand(rng, 0:length(genome[c])-width)
+        n = min(width, rand(rng, (L, L - 3)))                       # read 1 may be trimmed at its 3' end
+        first_base, mate = strand == 0 ? (start0, start0 + width - 25) : (start0 + width - n, start0)
+        proper, extra = rand(rng, (2, 2, 2, 2, 0)), rand(rng, (0, 0, 0, 0, 0x100, 0x400, 0x800))
+        size = strand == 0 ? width : -width
+        push!(paired, join(("p$i", 1 + proper + (strand == 0 ? 32 : 16) + 64 + extra, c, first_base + 1, q, "$(n)M", "=", mate + 1, size, "A"^n, "I"^n), '\t'))
+        push!(paired, join(("p$i", 1 + proper + (strand == 0 ? 16 : 32) + 128 + extra, c, mate + 1, q, "25M", "=", first_base + 1, -size, "A"^25, "I"^25), '\t'))
+        proper == 2 && extra == 0 && L <= width <= 80 || continue
+        push!(get!(() -> NTuple{3,Int}[], fragments, (c, start0, width)), (q < 2, strand == 0 ? start0 : start0 + width - L, strand))
+    end
+    placed_pairs = Dict{Tuple{String,Int,Int},Vector{Int}}()
+    for ((c, _, _), copies) in fragments
+        unsure, p, strand = minimum(copies)
+        push!(get!(() -> Int[], placed_pairs, (c, p, strand)), unsure == 1 ? 0 : 30)
+    end
+    @test maximum(length, values(fragments)) > 1
+    pair_bam = joinpath(dir, "pairs.bam")
+    to_bam(paired, pair_bam)
+    check_counts(pair_bam, placed_pairs, nothing, false; max_fragment=80)
+    check_counts(pair_bam, placed_pairs, 0, true; max_fragment=80)
     # Tables can be read back, and mistakes are caught
     @test UniMap.main(["count", "-m", joinpath(dir, "m"), "-b", bam, "-o", joinpath(dir, "cli"), "-L", "30", "--block", "130",
                        "--shift", "20", "--exclude-chroms", "x"]) == 0
@@ -485,8 +519,9 @@ if Sys.which("samtools") !== nothing
     bad = joinpath(dir, "bad.bam")
     to_bam(replace.(sam, "SN:c2\tLN:4000" => "SN:c2\tLN:4001"), bad)
     @test_throws "4001 bp long" count_reads(joinpath(dir, "m"), bad, joinpath(dir, "n"); L)
-    to_bam([sam[1:3]; "p\t1\tc1\t100\t30\t30M\t*\t0\t0\t$("A"^30)\t$("I"^30)"], bad)
-    @test_throws "read pairs" count_reads(joinpath(dir, "m"), bad, joinpath(dir, "n"); L)
+    to_bam([sam[1:4]; paired[4:5]], bad)
+    @test_throws "mixes" count_reads(joinpath(dir, "m"), bad, joinpath(dir, "n"); L)
+    @test_throws "no proper pairs" count_reads(joinpath(dir, "m"), pair_bam, joinpath(dir, "n"); L, max_fragment=L - 1)
 end
 end
 
@@ -747,4 +782,6 @@ end
 end
 end
 
+
+include("start_sites.jl")
 end

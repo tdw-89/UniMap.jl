@@ -31,13 +31,17 @@ end
 """
     Annotation
 
-Gene spans (union of each gene's exons, i.e. outermost TSS → outermost TES) and an
-alias table mapping gene IDs/names, transcript IDs and protein IDs to gene IDs.
+Gene spans (union of each gene's exons, i.e. outermost TSS → outermost TES), an
+alias table mapping gene IDs/names, transcript IDs and protein IDs to gene IDs, and
+the biotype of each gene that states one (e.g. `protein_coding`).
 """
 struct Annotation
     genes::Dict{String,GeneRecord}
     aliases::Dict{String,Set{String}}
+    biotypes::Dict{String,String}
 end
+
+const BIOTYPE_KEYS = ("gene_biotype", "biotype", "gene_type")   # NCBI, Ensembl, GENCODE
 
 function open_text(path::AbstractString)
     io = open(path)
@@ -101,6 +105,7 @@ function parse_gff3(io::IO)
     toplevel = Dict{String,Tuple{Span,String}}()  # id => (span, feature type)
     exon_spans = Dict{String,Span}()               # exon Parent => union of its exons
     feature_aliases = Dict{String,Set{String}}()   # alias => feature IDs
+    biotypes = Dict{String,String}()
     for line in eachline(io)
         (isempty(line) || line[1] == '#') && continue
         f = split(line, '\t')
@@ -122,6 +127,10 @@ function parse_gff3(io::IO)
         id === nothing && continue
         if par === nothing
             toplevel[id] = ((String(f[1]), strand, s0, e0), String(typ))
+            for key in BIOTYPE_KEYS
+                v = gff3_attr(attrs, key)
+                v === nothing || (biotypes[id] = v; break)
+            end
         else
             parent[id] = par
         end
@@ -158,13 +167,14 @@ function parse_gff3(io::IO)
         g = root(feat)
         haskey(genes, g) && add_alias!(aliases, alias, g)
     end
-    return Annotation(genes, aliases)
+    return Annotation(genes, aliases, filter!(p -> haskey(genes, p.first), biotypes))
 end
 
 function parse_gtf(io::IO)
     exon_spans = Dict{String,Span}()
     gene_feature_spans = Dict{String,Span}()
     aliases = Dict{String,Set{String}}()
+    biotypes = Dict{String,String}()
     for line in eachline(io)
         (isempty(line) || line[1] == '#') && continue
         f = split(line, '\t')
@@ -178,6 +188,10 @@ function parse_gtf(io::IO)
             merge_span!(exon_spans, gid, f[1], strand, s0, e0)
         elseif typ == "gene"
             merge_span!(gene_feature_spans, gid, f[1], strand, s0, e0)
+            for key in BIOTYPE_KEYS
+                v = gtf_attr(attrs, key)
+                v === nothing || (biotypes[gid] = v; break)
+            end
         end
         add_alias!(aliases, gid, gid)
         for key in ("gene_name", "transcript_id", "transcript_name", "protein_id")
@@ -189,7 +203,7 @@ function parse_gtf(io::IO)
         haskey(exon_spans, gid) || (exon_spans[gid] = span)
     end
     genes = Dict(id => GeneRecord(id, s...) for (id, s) in exon_spans)
-    return Annotation(genes, aliases)
+    return Annotation(genes, aliases, biotypes)
 end
 
 """Turn an annotation gene ID into a locus ID safe for read names and file names."""
