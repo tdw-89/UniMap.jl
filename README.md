@@ -285,7 +285,7 @@ unimap matches -f ref.fa -l loci.tsv -o matches/ -L 50
 - **Exact matches only.** A read with a near-identical copy elsewhere, one base different, counts as unique.
   bowtie2 also places such error-free reads with MAPQ ≥ 2, so "unique" here means the same as in the scores at that cutoff
   (tested on a synthetic genome). Sequencing errors and real variants can still mislead it.
-- **Single-end only for now.** A read pair can be unique when each of its reads isn't.
+- **Single reads only.** A read pair can be unique when each of its reads isn't.
 - **Cost:** one pass over the genome per 180 Mb of loci and flanks. For 1,501 gorilla genes with 50 kb flanks
   (124 Mb) it took about a minute on 6 threads.
 
@@ -302,23 +302,39 @@ unimap count -m matches/ -b sample.bam -o counts/sample
 | option | default | |
 |---|---|---|
 | `-m/--matches` | required | output directory of `unimap matches` |
-| `-b/--bam` | required | single-end reads aligned to the same reference; any order, no index needed |
+| `-b/--bam` | required | reads aligned to the same reference, single-end or paired; any order, no index needed |
 | `-o/--out` | required | output directory |
 | `-L/--read-length` | | needed only if the matches hold several read lengths |
 | `--block` | 1000 | block size (bp) |
 | `--shift` | 75 | count each read this far in from its 5' end: half the typical fragment length |
 | `--min-run` | read length | use only unique stretches of more than this many read starts |
 | `--mapq` | 2 | minimum mapping quality of unique reads (2 suits bowtie2) |
+| `--max-fragment` | 500 | of read pairs, use fragments up to this long |
 | `--exclude-chroms` | | leave out shared reads with a match on these chromosomes, e.g. `chrX,chrY` |
 
 - **Shared reads are counted at all their places together.** The aligner picks one of several equal places at random,
   so its choice says nothing, but the total is still informative. It belongs to all copies jointly, not to this gene.
 - **Short unique stretches are skipped.** A single different letter makes a stretch of exactly one read
   length. If the sample doesn't have that letter, its reads go to the wrong copy.
-- **Remove PCR duplicates first**, or mark them. Marked duplicates are skipped, as are secondary and failed alignments.
+- **A read pair counts as one read**: the read-length window at the end where read 1 starts. Only proper pairs with a fragment
+  between the read length and `--max-fragment` are used, and pairs with the same fragment count once, marked as duplicates or not. This is
+  tested against brute force on a synthetic genome, but not yet on a real paired-end BAM.
+- **Remove PCR duplicates first**, or mark them, if the reads are single-end. Marked duplicates are skipped, as are secondary and failed alignments.
 - **Include some ordinary genes.** What one block should hold at an average level is best measured in genes
   that are unique throughout, so put some in the loci given to `matches`.
 - **Cost:** 24 seconds and 1.7 GB of memory for 50 million reads and 1,501 gorilla genes.
+
+### `unimap start-sites`
+
+Estimates a ChIP mark's level at the start sites of recently duplicated genes, relative to Input. Each gene gets its own
+level, the average of its family, or "can't tell". One settings file describes a study, for any species and mark. The command runs
+`matches` and `count` itself, and skips steps that were already done with the same settings.
+
+```sh
+unimap start-sites study.toml
+```
+
+[docs/start_sites.md](docs/start_sites.md) has the settings, the method, how to check it on new data, and its limits.
 
 ### `unimap view`
 | option | default | |
@@ -464,8 +480,8 @@ full-panel cost estimates, are in
 julia --project -e 'using Pkg; Pkg.test(julia_args=["-t", "4"])'
 ```
 
-The unit tests use a synthetic genome. If `bowtie2`, `bowtie2-build` and `samtools` are
-on `PATH`, an end-to-end test also simulates, aligns and scores unique, exactly
+The unit tests use a synthetic genome. The tests of `count` and `start-sites` need `samtools`.
+If `bowtie2` and `bowtie2-build` are on `PATH` too, an end-to-end test also simulates, aligns and scores unique, exactly
 duplicated and near-duplicated loci.
 
 ## Roadmap

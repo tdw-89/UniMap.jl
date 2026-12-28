@@ -137,7 +137,11 @@ function step(f, s::Study, name::AbstractString, basis::AbstractDict, outputs; f
     return true
 end
 
-write_tsv(path, t::DataFrame) = CSV.write(path, t; delim='\t', transform=(_, v) -> v isa AbstractFloat ? (isnan(v) ? missing : round(v; sigdigits=4)) : v)
+"""Numbers to 4 digits; `NaN` and empty text as empty cells."""
+table_cell(v) = v
+table_cell(v::AbstractFloat) = isnan(v) ? missing : round(v; sigdigits=4)
+table_cell(v::AbstractString) = isempty(v) ? missing : v
+write_tsv(path, t::DataFrame) = CSV.write(path, t; delim='\t', transform=(_, v) -> table_cell(v))
 
 """The study's genes in the order of the counts, with unusable ordinary genes removed and the rest split for fitting if needed."""
 function study_genes(s::Study)

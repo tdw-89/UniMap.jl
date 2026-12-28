@@ -6,6 +6,7 @@
 
 """What `find_matches` wrote for one read length. `lengths` holds the chromosome lengths of its reference."""
 struct MatchTables{S<:NamedTuple}
+    dir::String
     L::Int
     flank::Int
     loci::Vector{Locus}
@@ -53,7 +54,7 @@ function load_matches(dir::AbstractString; L::Union{Nothing,Integer}=nothing)
         rows[shared.locus_id[i]] = from:i
         from = i + 1
     end
-    return MatchTables(m, Int(meta["matches"]["flank"]), read_loci(joinpath(dir, "loci.tsv")), runs, shared, rows,
+    return MatchTables(abspath(dir), m, Int(meta["matches"]["flank"]), read_loci(joinpath(dir, "loci.tsv")), runs, shared, rows,
                        Dict{String,Int}(meta["reference"]["chromosomes"]), String(meta["reference"]["sha256"]))
 end
 
@@ -333,16 +334,29 @@ function count_reads(matches_dir::AbstractString, bam::AbstractString, outdir::A
                      min_run::Union{Nothing,Integer}=nothing, min_mapq::Integer=2, max_fragment::Integer=500,
                      exclude_chroms::AbstractVector{<:AbstractString}=String[],
                      provenance::AbstractDict=Dict{String,Any}())
-    block > 0 || throw(ArgumentError("block must be positive"))
-    shift >= 0 || throw(ArgumentError("shift must be >= 0"))
     t = load_matches(matches_dir; L)
     run_limit = Int(something(min_run, t.L))
-    exclude = Set{String}(exclude_chroms)
-    unknown = setdiff(exclude, keys(t.lengths))
-    isempty(unknown) || @warn "No locus or match is on these excluded chromosomes" chromosomes = join(sort!(collect(unknown)), ", ")
     @info "Reading $bam"
     seconds = @elapsed ((reads, stats) = library_reads(bam, wanted_starts(t, run_limit), t.lengths, t.L, Int(min_mapq), Int(max_fragment)))
     @info "Read library" seconds = round(seconds; digits=1) stats...
+    return count_reads(t, reads, outdir; block, shift, min_run=run_limit, min_mapq, max_fragment, exclude_chroms, provenance,
+                       library=Dict("bam" => abspath(bam), (string(k) => v for (k, v) in pairs(stats))...))
+end
+
+"""
+    count_reads(t::MatchTables, reads::LibraryReads, outdir; library, block, shift, min_run, min_mapq, max_fragment, exclude_chroms, provenance)
+
+The same for `reads` from another source than a BAM. `t` comes from `load_matches`. `library` says where the reads are
+from; it is only recorded, like `min_mapq` and `max_fragment`, which must already have been applied.
+"""
+function count_reads(t::MatchTables, reads::LibraryReads, outdir::AbstractString; library::AbstractDict,
+                     block::Integer=1000, shift::Integer=75, min_run::Integer=t.L, min_mapq::Integer=2, max_fragment::Integer=500,
+                     exclude_chroms::AbstractVector{<:AbstractString}=String[], provenance::AbstractDict=Dict{String,Any}())
+    block > 0 || throw(ArgumentError("block must be positive"))
+    shift >= 0 || throw(ArgumentError("shift must be >= 0"))
+    exclude = Set{String}(exclude_chroms)
+    unknown = setdiff(exclude, keys(t.lengths))
+    isempty(unknown) || @warn "No locus or match is on these excluded chromosomes" chromosomes = join(sort!(collect(unknown)), ", ")
 
     parts = Vector{typeof(new_block_counts())}(undef, length(t.loci))
     Threads.@threads :dynamic for i in eachindex(t.loci)
@@ -351,7 +365,7 @@ function count_reads(matches_dir::AbstractString, bam::AbstractString, outdir::A
         n = length(b.numbers)
         rows = (locus_id=fill(l.id, n), L=fill(Int32(t.L), n), F=fill(Int32(t.L), n), block=collect(Int32, b.numbers),
                 (c => zeros(Int32, n) for c in (:unique_positions, :unique_reads, :shared_positions, :shared_places, :shared_reads))...)
-        count_unique!(rows, b, l, t, reads, run_limit)
+        count_unique!(rows, b, l, t, reads, Int(min_run))
         parts[i] = count_shared!(rows, b, l, t, reads, exclude)
     end
     counts = new_block_counts()
@@ -362,9 +376,9 @@ function count_reads(matches_dir::AbstractString, bam::AbstractString, outdir::A
     meta = Dict{String,Any}(
         "unimap" => Dict("version" => string(pkgversion(@__MODULE__)), "git_commit" => git_commit(),
                          "created" => string(now()), "julia" => string(VERSION)),
-        "matches" => Dict("dir" => abspath(matches_dir), "reference_sha256" => t.sha256),
-        "library" => Dict("bam" => abspath(bam), (string(k) => v for (k, v) in pairs(stats))...),
-        "count" => Dict("read_length" => t.L, "block" => block, "shift" => shift, "min_run" => run_limit,
+        "matches" => Dict("dir" => t.dir, "reference_sha256" => t.sha256),
+        "library" => library,
+        "count" => Dict("read_length" => t.L, "block" => block, "shift" => shift, "min_run" => min_run,
                         "min_mapq" => min_mapq, "max_fragment" => max_fragment, "exclude_chroms" => sort!(collect(exclude))),
         "provenance" => provenance,
     )

@@ -7,6 +7,7 @@ with error-free read pairs, aligns them genome-wide with bowtie2, and scores how
 covering each base map back to their origin. `README.md` is the user-facing reference (CLI
 options, output schemas, scoring definitions). `docs/probability_model.md` gives the formalism
 behind the counts. `docs/simulation_findings.md` records measured parameter choices and costs.
+`docs/start_sites.md` is the reference for `unimap start-sites`: settings, method and limits. Keep it in step.
 
 ## Commands
 
@@ -14,10 +15,10 @@ behind the counts. `docs/simulation_findings.md` records measured parameter choi
 julia --project -e 'using Pkg; Pkg.instantiate()'                 # setup (Julia >= 1.12)
 julia --project -e 'using Pkg; Pkg.test(julia_args=["-t", "4"])'  # full test suite
 julia -t 4 --project test/runtests.jl                             # faster: run tests without Pkg.test
-julia -t 8 --project -m UniMap <command> --help                   # CLI (loci|plan|align-batch|run|simulate|align-script|score|matches|count|view)
+julia -t 8 --project -m UniMap <command> --help                   # CLI (loci|plan|align-batch|run|simulate|align-script|score|matches|count|start-sites|view)
 ```
 
-- All tests are in `test/runtests.jl`, one top-level `@testset "UniMap"` with nested testsets, and
+- Tests are in `test/runtests.jl`, which includes `test/start_sites.jl`: one top-level `@testset "UniMap"` with nested testsets, and
   there is no filter mechanism. To iterate on a single testset, run the file's setup lines (the
   helpers and `const` genome at the top) plus that block in a REPL with `using UniMap, Test, Random`.
 - The `"align + score (synthetic genome)"` end-to-end testset only runs when `bowtie2`,
@@ -57,9 +58,20 @@ single-end reads of the loci match exactly, and which starts are unique in loci 
 with the same `ntHash` tables as Stage A but confirms every hit base by base (ntHash repeats itself every 64
 bases, so longer windows do collide), and records places instead of yes/no. Neighbouring starts whose matches
 move together are stored as one segment. Its loci starts follow the same rule as `fragment_starts` at step 1.
-**`count.jl`** (`count` / `count_reads`) reads those tables back and counts one real single-end library in blocks around each
+**`count.jl`** (`count` / `count_reads`) reads those tables back and counts one real library in blocks around each
 start site. It is the only code that sees a sample. It identifies a read by the L-base window at its 5' end, and counts
-shared reads at all their places together.
+shared reads at all their places together. A read pair is reduced to its read 1. The method for `MatchTables` and `LibraryReads`
+counts reads that don't come from a BAM.
+
+**`startsites/`** (`start-sites`, the submodule `UniMap.StartSites`) turns those counts into levels at the start sites of recent
+duplicates, driven by one TOML file. Nothing in it may depend on a species or mark: such choices are settings.
+- `study.jl` reads and checks the settings and runs the steps. `step` skips one if `<out>/steps/<name>.toml` holds the same
+  basis (settings and input files), so **every setting that affects a step's output must be in its basis**.
+- `genes.jl` picks duplicates and ordinary genes. `counts.jl` loads block counts and groups genes that share reads (families).
+- `levels.jl` has the estimates for one sample; `predict.jl` fits a `SpreadModel` and tests it by hiding reads and predicting them, through the
+  same code as the estimates. `centre` follows from the variances (`centred_model`); don't fit it, it is barely identified.
+- `replicates.jl` pools groups, widens ranges by how much replicates differ, and decides what is reported.
+- Random draws happen on one thread before any threaded part, so results depend on the seed only.
 
 Invariants that span files:
 
