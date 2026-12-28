@@ -64,10 +64,10 @@ shared reads at all their places together. A read pair is reduced to its read 1.
 counts reads that don't come from a BAM.
 
 **`startsites/`** (`start-sites`, the submodule `UniMap.StartSites`) turns those counts into levels at the start sites of recent
-duplicates, driven by one TOML file. Nothing in it may depend on a species or mark: such choices are settings.
+duplicates, of all genes with hard-to-see start sites, or of all genes (`select`), driven by one TOML file. Nothing in it may depend on a species or mark: such choices are settings.
 - `study.jl` reads and checks the settings and runs the steps. `step` skips one if `<out>/steps/<name>.toml` holds the same
   basis (settings and input files), so **every setting that affects a step's output must be in its basis**.
-- `genes.jl` picks duplicates and ordinary genes. `counts.jl` loads block counts and groups genes that share reads (families).
+- `genes.jl` picks the genes to estimate (`target`, `visible`) and ordinary genes, by dS or by start-site uniqueness. `counts.jl` loads block counts and groups genes that share reads (families).
 - `levels.jl` has the estimates for one sample; `predict.jl` fits a `SpreadModel` and tests it by hiding reads and predicting them, through the
   same code as the estimates. `centre` follows from the variances (`centred_model`); don't fit it, it is barely identified.
 - `replicates.jl` pools groups, widens ranges by how much replicates differ, and decides what is reported.

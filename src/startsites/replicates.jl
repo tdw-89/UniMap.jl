@@ -1,7 +1,7 @@
 # ---- Several replicates: what can be reported, and how far to trust it ----
 
 const MAX_FOLD = (own=5.0, family=3.0)          # a range must be narrower than this in every replicate to be reported
-const N_ALIKE = 50                              # ordinary genes with the most similar Input that a duplicate is compared with
+const N_ALIKE = 50                              # ordinary genes with the most similar Input that a gene is compared with
 
 """One mark's libraries: `replicate => (ChIP, Input) pairs`, one pair per group (such as a tissue)."""
 const Samples = Vector{Pair{String,Vector{Tuple{BlockCounts,BlockCounts}}}}
@@ -50,7 +50,7 @@ end
 
 """
     estimate_levels(samples, genes; own, model=nothing, families=Dict(), min_input=0.5, max_own_fold=5, max_family_fold=3)
-        -> (; duplicates, ordinary, checks)
+        -> (; genes, ordinary, checks)
 
 Estimate every gene's level at its start site from one mark's `samples`: `replicate => [(chip, input), ...]`, with one
 pair per group. `genes` has the columns `gene` and `kind`, in the order of the counts.
@@ -59,7 +59,8 @@ pair per group. `genes` has the columns `gene` and `kind`, in the order of the c
 - `own = :local` uses unique reads in the two blocks around the start site only. Groups count equally. Where Input is
   under `min_input` of the usual, own levels are dropped, because they run high there.
 
-A gene's own level is reported if its range is under `max_own_fold` wide in every replicate; else its family's average
+Level 1 comes from the genes of kind `ordinary`. The others are returned as `genes`, the kinds `target` and `visible` with
+their own widening. A gene's own level is reported if its range is under `max_own_fold` wide in every replicate; else its family's average
 if that is under `max_family_fold`; else "can't tell". The reported level is the mean of the replicates. Its range is
 widened by how much replicates differ beyond their own ranges.
 """
@@ -77,7 +78,7 @@ function estimate_levels(samples::Samples, genes::DataFrame; own::Symbol, model:
     end
     ordinary = findall(==("ordinary"), genes.kind)
     isempty(ordinary) && throw(ArgumentError("no ordinary genes"))
-    duplicate = genes.kind .== "duplicate"
+    rest = .!in.(genes.kind, Ref(("ordinary", "fit")))
 
     limits = (own=max_own_fold, family=max_family_fold)
     results = map((own=:own, family=:family)) do kind
@@ -96,9 +97,9 @@ function estimate_levels(samples::Samples, genes::DataFrame; own::Symbol, model:
     levels = map((own=:own, family=:family)) do kind
         r = results[kind]
         log_level, sd = fill(NaN, nrow(genes)), fill(NaN, nrow(genes))
-        for (name, group) in (("ordinary", genes.kind .== "ordinary"), ("duplicate", duplicate))
-            kind == :family && name == "ordinary" && continue               # ordinary genes have no family
-            rows = findall(group .& r.usable)
+        for name in ("ordinary", "target", "visible")
+            (kind == :family && name == "ordinary" || !(name in genes.kind)) && continue        # ordinary genes have no family
+            rows = findall((genes.kind .== name) .& r.usable)
             # Genes of one family share their family average, so it counts once
             once = kind == :family ? rows[unique(i -> family[rows[i]] == 0 ? -i : family[rows[i]], eachindex(rows))] : rows
             extra = length(samples) > 1 ? extra_variance(r.log_levels[once, :], r.variances[once, :]) : 0.0
@@ -111,6 +112,7 @@ function estimate_levels(samples::Samples, genes::DataFrame; own::Symbol, model:
     end
 
     t = copy(genes)
+    t.start_unique = vec(sum(c.unique_positions[block_rows(c, SITE.own), :]; dims=1)) ./ 4c.block_size
     t.family = family
     t.report = ifelse.(results.own.usable, "own level", ifelse.(results.family.usable, "family average", "can't tell"))
     for q in (:level, :low, :high)                                          # the estimate to use: own, else the family's
@@ -119,7 +121,7 @@ function estimate_levels(samples::Samples, genes::DataFrame; own::Symbol, model:
     t.times_ordinary = fill(NaN, nrow(t))
     for kind in (:family, :own)
         kind == :own && own == :nearby && continue                          # not measured in the same way as ordinary genes' sites
-        rows = findall(results[kind].usable .& duplicate .& (kind == :own .|| .!results.own.usable))
+        rows = findall(results[kind].usable .& rest .& (kind == :own .|| .!results.own.usable))
         reference = ordinary_site_levels(all_pairs, ordinary, kind)
         (isempty(rows) || isempty(reference[1])) && continue
         t.times_ordinary[rows] = against_alike(levels[kind].log_level[rows], results[kind].input[rows], reference...)
@@ -129,7 +131,7 @@ function estimate_levels(samples::Samples, genes::DataFrame; own::Symbol, model:
     end
     t.own_usable, t.family_usable = results.own.usable, results.family.usable
     t.own_fold, t.family_fold = results.own.fold, results.family.fold
-    t.own_input = ifelse.(isnan.(results.own.log_levels[:, 1]) .| (vec(sum(c.unique_positions[block_rows(c, SITE.own), :]; dims=1)) .== 0), NaN, results.own.input)
+    t.own_input = ifelse.(isnan.(results.own.log_levels[:, 1]) .| (t.start_unique .== 0), NaN, results.own.input)
     rows = block_rows(c, SITE.family)
     t.shared_positions = vec(sum(c.shared_positions[rows, :]; dims=1))
     t.mean_places = vec(sum(c.shared_places[rows, :]; dims=1)) ./ t.shared_positions
@@ -140,7 +142,7 @@ function estimate_levels(samples::Samples, genes::DataFrame; own::Symbol, model:
             t[!, "$(name)_$(kind)_$q"] = getfield.(r, q)
         end
     end
-    return (; duplicates=t[duplicate, :], ordinary=t[t.kind.=="ordinary", Not([:dS, :closest, :family, :times_ordinary])], checks=DataFrame(checks))
+    return (; genes=t[rest, :], ordinary=t[t.kind.=="ordinary", Not([:dS, :closest, :family, :times_ordinary])], checks=DataFrame(checks))
 end
 
 check_single_group(samples) = all(p -> length(last(p)) == 1, samples) ||

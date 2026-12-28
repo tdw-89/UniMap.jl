@@ -249,7 +249,7 @@ end
         predictions = hide(truth)
         summary = summarize_predictions(predictions)
         @test summary.region == ["1 kb", "1 kb", "2 kb", "2 kb"]
-        @test summary.kind == repeat(["duplicate", "ordinary"], 2)
+        @test summary.kind == repeat(["target", "ordinary"], 2)
         @test all(summary.n .> 250) && 0.93 < mean(predictions.inside) < 0.975
         @test all(0.85 .< summary.seen_over_predicted .< 1.18)
         # Ordinary genes are seen through the duplicate's gaps: about as many of
@@ -264,8 +264,8 @@ end
             hidden = region,
         )
         expected(kind) = mean(gappy.expected[gappy.kind .== kind])
-        @test expected("ordinary") ≈ expected("duplicate") rtol = 0.05
-        @test expected("duplicate") < 0.8 * 10 * 12
+        @test expected("ordinary") ≈ expected("target") rtol = 0.05
+        @test expected("target") < 0.8 * 10 * 12
         # A model that is too sure of itself is found out.
         too_sure = SpreadModel(;
             near = 0.05,
@@ -353,9 +353,9 @@ end
         shared_positions[51:52, 4] .= 200
         reads(per_block) = round.(Int32, positions .* permutedims(per_block) ./ 2000)
         make(n; low=n) = library(positions, reads([n, n, 0, 0, low]); shared_positions, shared_reads=round.(Int32, shared_positions .* n ./ 2000))
-        genes = DataFrame(gene=["g$i" for i in 1:5], kind=["ordinary", "ordinary", "duplicate", "duplicate", "duplicate"], chrom="c", start0=0, end0=1, strand="+", dS=0.0, closest="x")
+        genes = DataFrame(gene=["g$i" for i in 1:5], kind=["ordinary", "ordinary", "target", "target", "target"], chrom="c", start0=0, end0=1, strand="+", dS=0.0, closest="x")
         deep, shallow = (make(200), make(150; low=30)), (make(3), make(3))
-        run(samples; kw...) = estimate_levels(samples, genes; own=:nearby, model=GORILLA_H3K27ME3, families=Dict("g3" => 1), kw...).duplicates
+        run(samples; kw...) = estimate_levels(samples, genes; own=:nearby, model=GORILLA_H3K27ME3, families=Dict("g3" => 1), kw...).genes
         d = run(["one" => [deep], "two" => [deep]])
         @test d.report == ["family average", "can't tell", "own level"]
         @test d.family_level[1] ≈ 1 rtol = 0.05
@@ -365,9 +365,15 @@ end
         # One shallow replicate is enough to withhold the family average
         @test run(["one" => [deep], "two" => [shallow]]).report[1] == "can't tell"
         # With reads at the start site only, a gene with too little Input there gets no own level
-        near(; kw...) = estimate_levels(["one" => [deep], "two" => [deep]], genes; own=:local, kw...).duplicates
+        near(; kw...) = estimate_levels(["one" => [deep], "two" => [deep]], genes; own=:local, kw...).genes
         @test near().report[3] == "can't tell" && near(min_input=0.1).report[3] == "own level"
         @test near(min_input=0.1).own_input[3] ≈ 0.2 rtol = 0.05
+        # Visible genes are estimated in the same way, but apart: how much their replicates differ doesn't widen the targets' ranges
+        apart = copy(genes)
+        apart.kind[2] = "visible"
+        r = estimate_levels(["one" => [deep], "two" => [shallow]], apart; own=:nearby, model=GORILLA_H3K27ME3)
+        @test r.genes.gene == ["g2", "g3", "g4", "g5"] && r.genes.kind == ["visible", "target", "target", "target"]
+        @test r.genes.start_unique == [1, 0, 0, 1] && Set(r.checks.kind) == Set(["ordinary", "target", "visible"])
         # Mistakes
         @test_throws "needs a model" estimate_levels(["one" => [deep]], genes; own=:nearby)
         @test_throws "one group" run(["one" => [deep, deep]])
@@ -476,8 +482,8 @@ if Sys.which("samtools") !== nothing
     quietly(() -> run_study(settings))
 
     genes = read_gene_table(out("genes.tsv"))
-    # Protein IDs lead to genes; the first dS column with a value counts; pairs with a gene on x still make a duplicate
-    @test genes.gene[genes.kind.=="duplicate"] == sort(["d$i" for i in 1:33])
+    # Protein IDs lead to genes; the first dS column with a value counts; pairs with a gene on x still make a target
+    @test genes.gene[genes.kind.=="target"] == sort(["d$i" for i in 1:33])
     @test Set(genes.gene[genes.kind.=="ordinary"]) == Set("o$i" for i in 3:70)
     row(t, g) = only(eachrow(t[t.gene.==g, :]))
     @test row(genes, "d1").dS == 0.001 && row(genes, "d3").dS == 0.002 && row(genes, "d33").closest == "s1"
@@ -534,15 +540,36 @@ if Sys.which("samtools") !== nothing
     quietly(() -> run_study(settings))
     @test read(joinpath(dir, "out3", "K27", "levels.tsv")) == read(out("K27", "levels.tsv"))
 
+    # Picking genes by how unique their start sites are finds copies that no table lists, and "all" adds the rest
+    lines = readlines(joinpath(dir, "ds.csv"))
+    write(joinpath(dir, "few.csv"), join(lines[[1:1; 10:end]], '\n') * '\n')         # without d1 to d16
+    kinds(name) = (t = read_gene_table(joinpath(dir, name, "genes.tsv")); Dict(k => Set(t.gene[t.kind.==k]) for k in unique(t.kind)))
+    hidden = Set("d$i" for i in 1:33)
+    for (select, name) in (("recent", "few"), ("hidden", "out4"), ("all", "out5"))
+        write(reused, replace(text, "ds.csv" => "few.csv", "\"out\"" => "\"$name\"", "[genes]" => "[genes]\nselect = \"$select\"\nn_ordinary = 60"))
+        quietly(() -> run_study(reused; steps=select == "recent" ? ["genes"] : ["genes", "matches", "count", "levels"]))
+    end
+    @test kinds("few")["target"] == Set("d$i" for i in 17:33)
+    @test kinds("out4")["target"] == hidden == kinds("out5")["target"]
+    @test kinds("out4")["ordinary"] == kinds("out5")["ordinary"] && length(kinds("out4")["ordinary"]) == 60
+    @test kinds("out5")["visible"] == setdiff(Set("o$i" for i in 1:70), kinds("out5")["ordinary"]) && !haskey(kinds("out4"), "visible")
+    everything = CSV.read(joinpath(dir, "out5", "K27", "levels.tsv"), DataFrame; delim='\t')
+    @test nrow(everything) == 43 && all(everything.start_unique[everything.kind.=="visible"] .== 1)
+    @test all(0.4 .< everything.start_unique[everything.kind.=="target"] .< 0.6)
+    # What is counted for a gene doesn't depend on the other genes in the study
+    counted(name) = (c = load_block_counts(joinpath(dir, name, "counts", "a_chip"); reach=1400, genes=["d1", "d2", "d33"]); [getfield(c, f) for f in S.COUNT_COLUMNS])
+    @test counted("out") == counted("out4") == counted("out5")
+
     # Mistakes are caught before anything runs
     @test_throws "unknown step" run_study(settings; steps=["count", "level"])
     missteps = joinpath(dir, "fresh.toml")
-    write(missteps, replace(text, "\"out\"" => "\"out4\""))
+    write(missteps, replace(text, "\"out\"" => "\"fresh\""))
     @test_throws "step `genes`" quietly(() -> run_study(missteps; steps=["matches"]))
     for (change, message) in ["shift = 10" => "shfit = 10" => "unknown setting shfit in [reads]", "own = \"local\"" => "" => "needs `own`",
                               r"model = .*" => "model = \"gorilla\"" => "`model` in [levels]", "g.fa" => "gone.fa" => "fasta not found",
                               "length = 30\n" => "" => "needs `length`", "a_chip.bam" => "c_chip.bam" => "file not found", "replicate = \"b\"" => "replicate = \"a\"" => "repeats",
-                              "paralogs = \"ds.csv\"" => "" => "[genes] needs", "replicate = \"b\"" => "replicate = \"b\"\ngroup = \"liver\"" => "same groups",
+                              "paralogs = \"ds.csv\"" => "" => "[genes] needs", "[genes]" => "[genes]\nselect = \"some\"" => "`select` in [genes]",
+                              "[genes]" => "[genes]\nselect = \"all\"\ntable = \"ds.csv\"" => "both a `table` and `select`", "replicate = \"b\"" => "replicate = \"b\"\ngroup = \"liver\"" => "same groups",
                               r"model = .*" => "model = {near = 1.0}" => "`model` in [levels]"] .|> (p -> (p.first => p.second.first, p.second.second))
         write(missteps, replace(text, change))
         @test_throws message read_study(missteps)

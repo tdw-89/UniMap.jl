@@ -135,26 +135,26 @@ function hide_blocks(r::BlockReads, hide::AbstractVector{Bool}, depths)
 end
 
 """
-    hide_and_predict(rng, samples, duplicates, ordinary_genes; model, hidden=["2 kb" => -2:1, "5 kb" => -5:4], controls=3)
+    hide_and_predict(rng, samples, targets, ordinary_genes; model, hidden=["2 kb" => -2:1, "5 kb" => -5:4], controls=3)
 
-Given `sample name => (chip, input)` pairs, hide the unique reads of each duplicate in the `hidden` blocks and predict
+Given `sample name => (chip, input)` pairs, hide the unique reads of each target gene in the `hidden` blocks and predict
 them from the rest. Each test is repeated on `controls` random ordinary genes seen through the same gaps. Returns one
 row per prediction, for [`summarize_predictions`](@ref). Use ordinary genes the model was not fitted on.
 """
-function hide_and_predict(rng, samples, duplicates, ordinary_genes; model::SpreadModel,
+function hide_and_predict(rng, samples, targets, ordinary_genes; model::SpreadModel,
                           hidden=["2 kb" => -2:1, "5 kb" => -5:4], controls::Integer=3)
     keys, cases = NamedTuple[], HiddenReads[]
     for (name, (chip, input)) in samples
         check_comparable(chip, input)
         ordinary = gene_columns(chip, ordinary_genes)
         depths = sample_depths(chip, input, ordinary)
-        for (region, blocks) in hidden, gene in gene_columns(chip, duplicates)
+        for (region, blocks) in hidden, gene in gene_columns(chip, targets)
             hide = in.(chip.blocks, Ref(blocks))
             r = BlockReads(chip, input, gene)
             case = hide_blocks(r, hide, depths)
             case === nothing && continue
             key = (sample=String(name), gene=chip.gene_ids[gene], region=String(region))
-            push!(keys, (; key..., kind="duplicate"))
+            push!(keys, (; key..., kind="target"))
             push!(cases, case)
             for _ in 1:controls
                 case = hide_blocks(through_gaps(rng, BlockReads(chip, input, rand(rng, ordinary)), r.share), hide, depths)
@@ -187,7 +187,7 @@ end
     summarize_predictions(predictions; max_fold=Inf) -> DataFrame
 
 Summarize the predictions whose range is under `max_fold` wide, per region and kind of gene. `inside` should be near
-0.95, and `duplicate` rows should look like `ordinary` ones. `typical_error` is a fold difference, and `same_guess` what
+0.95, and `target` rows should look like `ordinary` ones. `typical_error` is a fold difference, and `same_guess` what
 it would be if every gene got the same prediction: nearby sequence only helps if the first is clearly smaller.
 `seen_over_predicted` shows a lean.
 """

@@ -1,5 +1,5 @@
 """
-Levels of a ChIP mark at the start sites of recently duplicated genes, for any species and mark.
+Levels of a ChIP mark at the start sites of genes with near-identical copies, for any species and mark.
 
 Most reads from a recent duplicate fit several copies. This module reports, per gene, its own level (from reads
 that fit nowhere else), the average level of its family (from the shared reads), or "can't tell".

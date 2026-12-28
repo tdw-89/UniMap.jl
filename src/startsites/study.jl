@@ -5,7 +5,7 @@ const MAX_FIT_GENES = 250               # more ordinary genes than this slow the
 const KNOWN_SETTINGS = Dict(
     "" => ["out", "reference", "genes", "reads", "levels", "sample"],
     "reference" => ["fasta", "annotation", "matches", "exclude_chroms"],
-    "genes" => ["table", "paralogs", "ds_columns", "max_ds", "ordinary_min_ds", "n_ordinary", "seed"],
+    "genes" => ["table", "select", "max_unique", "paralogs", "ds_columns", "max_ds", "ordinary_min_ds", "n_ordinary", "seed"],
     "reads" => ["length", "shift", "block", "flank", "max_places", "min_run", "min_mapq", "max_fragment"],
     "levels" => ["own", "model", "min_visible", "min_input", "max_own_fold", "max_family_fold", "seed"],
     "sample" => ["mark", "replicate", "group", "chip", "input"])
@@ -61,7 +61,10 @@ function read_study(path::AbstractString)
     haskey(reference, "matches") || haskey(reference, "fasta") || complain("$path: [reference] needs `fasta`, or `matches` from an earlier run")
     haskey(genes, "table") || haskey(genes, "paralogs") || complain("$path: [genes] needs `paralogs` to choose the genes from, or a `table` of genes")
     haskey(genes, "table") || haskey(reference, "annotation") || complain("$path: choosing genes needs `annotation` in [reference]")
-    merge!(genes, merge(Dict{String,Any}("ds_columns" => ["tree_dS"], "max_ds" => 0.005, "ordinary_min_ds" => 0.05, "n_ordinary" => 1500, "seed" => 1), genes))
+    haskey(genes, "table") && haskey(genes, "select") && complain("$path: [genes] has both a `table` and `select`; choose one")
+    get(genes, "select", "recent") in SELECTIONS || complain("$path: `select` in [genes] is one of $(join(SELECTIONS, ", "))")
+    get(genes, "select", "recent") == "recent" || haskey(reference, "fasta") || complain("$path: select = \"$(genes["select"])\" needs `fasta` in [reference]")
+    merge!(genes, merge(Dict{String,Any}("select" => "recent", "max_unique" => 0.9, "ds_columns" => ["tree_dS"], "max_ds" => 0.005, "ordinary_min_ds" => 0.05, "n_ordinary" => 1500, "seed" => 1), genes))
 
     haskey(reads, "length") || complain("$path: [reads] needs `length`, the read length")
     merge!(reads, merge(Dict{String,Any}("shift" => 75, "block" => 1000, "flank" => 50_000, "max_places" => 10, "min_run" => reads["length"],
@@ -143,13 +146,16 @@ table_cell(v::AbstractFloat) = isnan(v) ? missing : round(v; sigdigits=4)
 table_cell(v::AbstractString) = isempty(v) ? missing : v
 write_tsv(path, t::DataFrame) = CSV.write(path, t; delim='\t', transform=(_, v) -> table_cell(v))
 
-"""The study's genes in the order of the counts, with unusable ordinary genes removed and the rest split for fitting if needed."""
+"""
+The study's genes. Ordinary genes must be visible nearly throughout, or they would not show what level 1 is; the others are
+left out, or kept as `visible` genes if the study is about all genes.
+"""
 function study_genes(s::Study)
     genes = read_gene_table(joinpath(s.out, "genes.tsv"))
     c = load_block_counts(counts_dir(s, s.samples[1].chip); reach=s.reads["flank"], genes=genes.gene)
-    # Ordinary genes must be visible nearly throughout, or they would not show what level 1 is
-    visible = [mean(p) for p in eachcol(c.unique_positions)] .> s.levels["min_visible"] * 2c.block_size
-    genes = genes[(genes.kind.=="duplicate").|visible, :]
+    unfit = in.(genes.kind, Ref(("ordinary", "fit"))) .& ([mean(p) for p in eachcol(c.unique_positions)] .<= s.levels["min_visible"] * 2c.block_size)
+    genes.kind[unfit] .= "visible"
+    s.genes["select"] == "all" || (genes = genes[.!unfit, :])
     n = count(==("ordinary"), genes.kind)
     n < 50 && complain("only $n ordinary genes are at least $(round(Int, 100s.levels["min_visible"]))% unique around the start site; add more")
     return genes
@@ -187,7 +193,9 @@ function genes_step(s::Study)
         genes = genes[.!in.(genes.chrom, Ref(excluded)), :]
         nrow(genes) < n && println("  left out $(n - nrow(genes)) genes on excluded chromosomes")
     else
-        genes = pick_genes(ann, pairs; max_ds=s.genes["max_ds"], ordinary_min_ds=s.genes["ordinary_min_ds"],
+        start_unique = s.genes["select"] == "recent" ? nothing :
+                       start_uniqueness(ann, U.IndexedFasta(s.reference["fasta"]); read_length=s.reads["length"], window=s.reads["block"], exclude_chroms=excluded)
+        genes = pick_genes(ann, pairs; start_unique, all=s.genes["select"] == "all", max_unique=s.genes["max_unique"], max_ds=s.genes["max_ds"], ordinary_min_ds=s.genes["ordinary_min_ds"],
                            n_ordinary=s.genes["n_ordinary"], seed=s.genes["seed"], exclude_chroms=excluded)
     end
     mkpath(s.out)
@@ -210,10 +218,10 @@ function check_mark(s::Study, mark)
     single = [r => first(pairs) for (r, pairs) in samples]
     several = length(last(first(samples))) > 1
     fit_genes, test_genes = split_ordinary(s, genes)
-    duplicates = genes.gene[genes.kind.=="duplicate"]
+    targets = genes.gene[genes.kind.=="target"]
     dir = mkpath(mark_dir(s, mark))
     if s.levels["model"] == "fit"
-        f = fit_spread_model(Xoshiro(s.levels["seed"]), last.(single), fit_genes, duplicates)
+        f = fit_spread_model(Xoshiro(s.levels["seed"]), last.(single), fit_genes, targets)
         model = f.model
         about = Dict("source" => "fitted", "n_genes" => length(fit_genes), "n_cases" => f.n_cases, "score" => f.score, "start_score" => f.start_score)
     else
@@ -221,7 +229,7 @@ function check_mark(s::Study, mark)
         about = Dict("source" => "settings file")
     end
     open(io -> TOML.print(io, Dict("model" => model_dict(model), "about" => about); sorted=true), joinpath(dir, "model.toml"), "w")
-    t = summarize_predictions(hide_and_predict(Xoshiro(s.levels["seed"]), single, duplicates, test_genes; model))
+    t = summarize_predictions(hide_and_predict(Xoshiro(s.levels["seed"]), single, targets, test_genes; model))
     write_tsv(joinpath(dir, "nearby_check.tsv"), t)
     println("  $mark, model $(about["source"]): ", show_model(model))
     println("  Hiding unique reads around start sites and predicting them from those nearby", several ? " (first group only):" : ":")
@@ -245,20 +253,23 @@ end
 function levels_mark(s::Study, mark)
     genes = study_genes(s)
     samples = load_samples(s, mark, genes.gene)
-    duplicates = genes.gene[genes.kind.=="duplicate"]
     dir = mkpath(mark_dir(s, mark))
     own = Symbol(s.levels["own"])
     model = own == :nearby ? model_from(TOML.parsefile(output_file(dir, "model.toml"))["model"]) : nothing
     block = samples[1][2][1][1].block_size
-    families = start_site_families(matches_dir(s), duplicates; window=2block, exclude=s.reference["exclude_chroms"])
+    families = start_site_families(matches_dir(s), genes.gene[in.(genes.kind, Ref(("target", "visible")))]; window=2block, exclude=s.reference["exclude_chroms"])
     r = estimate_levels(samples, genes; own, model, families, min_input=s.levels["min_input"],
                         max_own_fold=s.levels["max_own_fold"], max_family_fold=s.levels["max_family_fold"])
-    write_tsv(joinpath(dir, "levels.tsv"), sort(select(r.duplicates, Not(:kind)), [:chrom, :start0]))
+    write_tsv(joinpath(dir, "levels.tsv"), sort(r.genes, [:chrom, :start0]))
     write_tsv(joinpath(dir, "ordinary_levels.tsv"), sort(select(r.ordinary, Not(:kind)), [:chrom, :start0]))
     write_tsv(joinpath(dir, "replicate_check.tsv"), r.checks)
 
-    d = r.duplicates
-    println("  $mark: $(nrow(d)) duplicates: ", join(["$k $(count(==(k), d.report))" for k in ("own level", "family average", "can't tell")], ", "))
+    d = r.genes
+    println("  $mark:")
+    for kind in ("target", "visible")
+        x = d[d.kind.==kind, :]
+        isempty(x) || println("    $(nrow(x)) $kind genes: ", join(["$k $(count(==(k), x.report))" for k in ("own level", "family average", "can't tell")], ", "))
+    end
     for c in eachrow(r.checks)
         @printf("    %-9s %-6s %4d genes, %4d separate", c.kind, c.estimate, c.n_genes, c.n_separate)
         isnan(c.correlation) ? println() :
@@ -292,7 +303,9 @@ function run_study(path::AbstractString; steps=STEPS, force::Bool=false)
         if haskey(s.genes, "table")
             basis["table"] = stamp(s.genes["table"])
         else
-            merge!(basis, Dict(k => s.genes[k] for k in ("ordinary_min_ds", "n_ordinary", "seed")))
+            merge!(basis, Dict(k => s.genes[k] for k in ("select", "ordinary_min_ds", "n_ordinary", "seed")))
+            s.genes["select"] == "recent" || merge!(basis, Dict("max_unique" => s.genes["max_unique"], "length" => s.reads["length"], "block" => s.reads["block"],
+                                                                "fasta" => stamp(s.reference["fasta"])))
         end
         if haskey(s.genes, "paralogs")
             merge!(basis, Dict(k => s.genes[k] for k in ("ds_columns", "max_ds")), Dict("paralogs" => stamp(s.genes["paralogs"])))
@@ -304,11 +317,12 @@ function run_study(path::AbstractString; steps=STEPS, force::Bool=false)
     gene_stamp() = (need(gene_file, "genes"); Dict{String,Any}("sha256" => U.file_sha256(gene_file)))
 
     if runs("matches") && !haskey(s.reference, "matches")
-        basis = merge(Dict{String,Any}(k => s.reads[k] for k in ("length", "flank", "max_places")),
+        basis = merge(Dict{String,Any}(k => s.reads[k] for k in ("length", "flank", "block", "max_places")),
                       Dict{String,Any}("genes" => gene_stamp(), "fasta" => stamp(s.reference["fasta"])))
         step(s, "matches", basis, [joinpath(matches_dir(s), "matches.toml")]; force) do
-            U.find_matches(U.IndexedFasta(s.reference["fasta"]), gene_loci(read_gene_table(gene_file)), matches_dir(s); read_lengths=[s.reads["length"]],
-                           flank=s.reads["flank"], max_places=s.reads["max_places"], provenance=Dict{String,Any}("command" => "start-sites", "study" => s.path))
+            U.find_matches(U.IndexedFasta(s.reference["fasta"]), gene_loci(read_gene_table(gene_file), 3s.reads["block"]), matches_dir(s); read_lengths=[s.reads["length"]],
+                           # One block more than is used: how long a unique run is can't be seen at the very end
+                           flank=s.reads["flank"] + s.reads["block"], max_places=s.reads["max_places"], provenance=Dict{String,Any}("command" => "start-sites", "study" => s.path))
         end
     end
 
@@ -332,7 +346,7 @@ function run_study(path::AbstractString; steps=STEPS, force::Bool=false)
         for mark in marks(s)
             libraries = Dict{String,Any}("$(x.replicate) $(x.group)" => Dict{String,Any}(k => stamp(counts_dir(s, getfield(x, Symbol(k)))) for k in ("chip", "input"))
                                          for x in s.samples if x.mark == mark)
-            shared = Dict{String,Any}("genes" => gene_stamp(), "counts" => libraries, "flank" => s.reads["flank"], "min_visible" => s.levels["min_visible"])
+            shared = Dict{String,Any}("genes" => gene_stamp(), "counts" => libraries, "flank" => s.reads["flank"], "min_visible" => s.levels["min_visible"], "select" => s.genes["select"])
             dir = mark_dir(s, mark)
             if runs("check")
                 basis = merge(shared, Dict{String,Any}(k => s.levels[k] for k in ("own", "model", "seed")))
